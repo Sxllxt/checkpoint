@@ -98,12 +98,7 @@ checkpoint/
 - [Esquema do Banco de Dados](docs/DATABASE_SCHEMA.md)
 - [Guia de Desenvolvimento](docs/DEVELOPMENT_GUIDE.md)
 - [Status do Projeto](docs/PROJECT_STATUS.md)
-- [Política de Assinatura de Código](docs/CODE_SIGNING_POLICY.md)
 - [Política de Privacidade](docs/PRIVACY_POLICY.md)
-
-## Política de Assinatura de Código
-
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Consulte [docs/CODE_SIGNING_POLICY.md](docs/CODE_SIGNING_POLICY.md) e [docs/PRIVACY_POLICY.md](docs/PRIVACY_POLICY.md) para detalhes completos.
 
 ## Contribuição
 

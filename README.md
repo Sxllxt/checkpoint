@@ -98,12 +98,7 @@ checkpoint/
 - [Database Schema](docs/DATABASE_SCHEMA.md)
 - [Development Guide](docs/DEVELOPMENT_GUIDE.md)
 - [Project Status](docs/PROJECT_STATUS.md)
-- [Code Signing Policy](docs/CODE_SIGNING_POLICY.md)
 - [Privacy Policy](docs/PRIVACY_POLICY.md)
-
-## Code Signing Policy
-
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [docs/CODE_SIGNING_POLICY.md](docs/CODE_SIGNING_POLICY.md) and [docs/PRIVACY_POLICY.md](docs/PRIVACY_POLICY.md) for full details.
 
 ## Contributing
 
