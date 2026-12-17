@@ -118,10 +118,12 @@ A navegação ocorre sem recarregamento de página (*Single Page Application*):
 * **Atividade (`nav-atividade`):** Feed cronológico decrescente de todos os snapshots com filtro por jogo e botão de restauração.
 * **Nuvem (`nav-nuvem`):** Status dos provedores, detecção automática de pastas locais (OneDrive/Google Drive) e botão de alternância.
 * **Configurações (`nav-config`):** Parâmetros de retenção de versões, tempo de debounce, autostart e ferramentas de manutenção (otimização do banco e exportação em ZIP).
+* **Card de Atualização na Sidebar (`sidebar-update-card`):** Versão instalada, status e ações de verificar/instalar atualização ficam no rodapé da sidebar, acima de Configurações (não mais dentro das Configurações). Quando há nova versão, o card acende em azul/ciano e exibe o botão de instalação e as notas da versão.
+* **Identidade Visual:** A marca do app (sidebar e barra de título) é uma bandeirinha de checkpoint em SVG inline, combinando com o toast. O modo escuro usa brilho ambiente em gradientes CSS e painéis translúcidos (vidro falso, sem `backdrop-filter` generalizado); o modo claro usa superfícies sólidas opacas, fundo uniforme e nenhum bloom, para nenhuma cor se sobrepor na faixa superior.
 
 ### 4.2. Diálogos e Feedback Visual
 * **Modal de Confirmação In-App (`showConfirmDialog`):** Diálogo assíncrono baseado em `Promise<boolean>` estilizado com a paleta do app, eliminando o feio e bloqueante `window.confirm()` nativo do browser.
-* **Sistema de Toasts Flutuantes (`showToast`):** Notificações de feedback visual no canto da tela com auto-dismiss após 4 segundos e estilos distintos para `success`, `error` e `info`.
+* **Sistema de Toasts Flutuantes (`showToast`):** Notificações em formato de bandeirinha de checkpoint (mastro com bolinha dourada e flâmula com recorte em V) fincadas no canto inferior direito, com auto-dismiss após 4 segundos e cores distintas para `success` (verde), `error` (vermelho) e `info` (azul/ciano).
 * **Formatação de Tempo Relativo (`timeAgo`):** Converte strings ISO 8601 em descrições amigáveis em português (`agora mesmo`, `há 15 min`, `há 2h`, `10 de out`).
 * **Polling Leve Inteligente:** Um `setInterval` de 10 segundos atualiza periodicamente apenas a aba que está visível no momento (`nav-inicio` ou `nav-atividade`), sem desperdiçar ciclos de CPU em abas ocultas.
 
