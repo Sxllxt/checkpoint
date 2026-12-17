@@ -838,3 +838,89 @@ async fn test_case_l_atomic_upload_success_commits_metadata_and_deletes_queue_it
     assert!(updated.cloud_path.is_some());
     assert!(updated.drive_file_id.is_some());
 }
+
+#[tokio::test]
+async fn test_prune_old_version_and_failed_upload_never_deletes_latest_cloud_copy() {
+    let conn = setup_test_db();
+    let temp = tempdir().unwrap();
+    let backup_root = temp.path().to_path_buf();
+
+    let (_game, _loc, file, b1) =
+        create_test_hierarchy(&conn, &backup_root, "slot1.sav", b"v1_data");
+
+    let backups_repo = BackupsRepo::new(&conn);
+    let queue_repo = SyncQueueRepo::new(&conn);
+
+    // 1. v1 já sincronizada no provedor de pasta local (`<Jogo>/latest/slot1.sav`)
+    let shared_cloud_path = "TestGame/latest/slot1.sav";
+    backups_repo
+        .update_cloud_metadata(b1.id, shared_cloud_path, shared_cloud_path)
+        .unwrap();
+    backups_repo
+        .update_sync_status(b1.id, &SyncStatus::Synced)
+        .unwrap();
+
+    // 2. v2 criada localmente, mas seu upload ainda está pendente/falho (drive_file_id = None)
+    let b2 = Backup {
+        id: Uuid::new_v4(),
+        file_id: file.id,
+        version: 2,
+        cloud_path: None,
+        drive_file_id: None,
+        content_hash: Some(
+            "2222222222222222222222222222222222222222222222222222222222222222".into(),
+        ),
+        sync_status: SyncStatus::Failed,
+        created_at: Utc::now(),
+    };
+    backups_repo.insert(&b2).unwrap();
+
+    // 3. Poda mantendo 1 versão: v1 NÃO deve enfileirar SyncOperation::Delete remoto
+    backups_repo.prune_old_versions(file.id, 1).unwrap();
+    assert!(
+        queue_repo.list_pending().unwrap().is_empty(),
+        "Poda de v1 com caminho compartilhado latest/ não deve enfileirar Delete remoto"
+    );
+    assert!(backups_repo.find_by_id(b1.id).unwrap().is_none());
+    assert!(backups_repo.find_by_id(b2.id).unwrap().is_some());
+
+    // 4. Defesa em profundidade no SyncEngine: mesmo se já existir um item Delete legado na fila
+    //    apontando para `TestGame/latest/slot1.sav` com v2 presente, o engine NÃO chama provider.delete
+    let b1_legacy = Backup {
+        id: Uuid::new_v4(),
+        file_id: file.id,
+        version: 1,
+        cloud_path: Some(shared_cloud_path.to_string()),
+        drive_file_id: Some(shared_cloud_path.to_string()),
+        content_hash: None,
+        sync_status: SyncStatus::Synced,
+        created_at: Utc::now(),
+    };
+    backups_repo.insert(&b1_legacy).unwrap();
+    queue_repo
+        .enqueue(&SyncQueueItem {
+            id: Uuid::new_v4(),
+            backup_id: b1_legacy.id,
+            operation: SyncOperation::Delete,
+            status: SyncStatus::Pending,
+            attempts: 0,
+            created_at: Utc::now(),
+        })
+        .unwrap();
+
+    let mock_cloud = MockCloudProvider::new();
+    let engine = SyncEngine::with_config(
+        mock_cloud.clone(),
+        backup_root,
+        SyncEngineConfig::fast_for_tests(),
+    );
+    engine.process_queue(&conn).await.unwrap();
+
+    assert!(
+        mock_cloud.deleted().is_empty(),
+        "A cópia atual em TestGame/latest/slot1.sav NUNCA pode ser deletada na nuvem"
+    );
+    assert!(queue_repo.list_pending().unwrap().is_empty());
+    assert!(backups_repo.find_by_id(b1_legacy.id).unwrap().is_none());
+    assert!(backups_repo.find_by_id(b2.id).unwrap().is_some());
+}

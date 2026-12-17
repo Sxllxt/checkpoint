@@ -66,16 +66,38 @@ impl<'a> BackupsRepo<'a> {
 
     /// Retorna o conjunto de todos os `content_hash` atualmente referenciados em `backups`.
     /// Usado pela coleta de objetos órfãos em `objects/<xx>/<hash>`.
+    /// Propaga qualquer erro de leitura do SQLite (nunca descarta linhas com `filter_map`)
+    /// para evitar tratar um hash válido como órfão.
     pub fn list_referenced_content_hashes(&self) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT content_hash FROM backups
              WHERE content_hash IS NOT NULL AND content_hash != ''",
         )?;
-        let hashes = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let hashes: HashSet<String> = rows.collect::<rusqlite::Result<HashSet<String>>>()?;
         Ok(hashes)
+    }
+
+    /// Retorna o total de registros existentes na tabela `backups`.
+    pub fn count_all(&self) -> Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM backups", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Verifica se o `drive_file_id` de `backup` é compartilhado com outro backup restante
+    /// ou aponta para uma cópia ativa compartilhada (`latest/`) enquanto existem outras versões
+    /// do mesmo `file_id` no banco (inclusive se o upload da versão mais nova ainda estiver pendente/falho).
+    ///
+    /// Quando retorna `true`, **NUNCA** se deve executar `SyncOperation::Delete` remoto,
+    /// pois isso apagaria a cópia atual na nuvem (`<Jogo>/latest/<arquivo>`).
+    pub fn is_cloud_ref_protected_from_delete(
+        &self,
+        backup: &Backup,
+        drive_file_id: &str,
+    ) -> Result<bool> {
+        is_cloud_ref_protected_from_delete_conn(self.conn, backup, drive_file_id)
     }
 
     /// Remove registros de backup mais antigos que `days_to_keep`, **preservando sempre
@@ -199,9 +221,24 @@ impl<'a> BackupsRepo<'a> {
         let tx = self.conn.unchecked_transaction()?;
 
         for b in &old_backups {
-            if let Some(ref _drive_id) = b.drive_file_id {
-                // Preserva a referência remota: enfileira SyncOperation::Delete
-                // se ainda não estiver na fila.
+            if let Some(ref drive_id) = b.drive_file_id {
+                // Se o drive_file_id é compartilhado com outra versão ou aponta para a cópia
+                // ativa (`latest/`) com versões mais novas presentes, NÃO enfileira Delete remoto
+                // (senão apagaria o save atual na nuvem); remove apenas o registro antigo do DB.
+                if is_cloud_ref_protected_from_delete_conn(&tx, b, drive_id)? {
+                    tx.execute(
+                        "DELETE FROM sync_queue WHERE backup_id = ?1",
+                        params![b.id.to_string()],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM backups WHERE id = ?1",
+                        params![b.id.to_string()],
+                    )?;
+                    continue;
+                }
+
+                // Preserva a referência remota exclusiva (ex.: File ID opaco por versão):
+                // enfileira SyncOperation::Delete se ainda não estiver na fila.
                 let mut check_stmt = tx.prepare(
                     "SELECT COUNT(*) FROM sync_queue WHERE backup_id = ?1 AND operation = 'delete'",
                 )?;
@@ -235,6 +272,52 @@ impl<'a> BackupsRepo<'a> {
         tx.commit()?;
         Ok(old_backups)
     }
+}
+
+/// Verifica (usando `Connection` ou `Transaction`) se um `drive_file_id` não pode ser deletado
+/// na nuvem porque outro backup restante compartilha o mesmo ID/caminho ou porque aponta para
+/// uma pasta compartilhada `latest/` enquanto o arquivo ainda possui outras versões no banco.
+fn is_cloud_ref_protected_from_delete_conn(
+    conn: &Connection,
+    backup: &Backup,
+    drive_file_id: &str,
+) -> Result<bool> {
+    let backup_id_str = backup.id.to_string();
+
+    // 1. Outro backup restante referencia o mesmo drive_file_id (ex.: mesmo caminho na pasta local)
+    let shared_drive_id_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM backups WHERE id != ?1 AND LOWER(drive_file_id) = LOWER(?2)",
+        params![backup_id_str, drive_file_id],
+        |row| row.get(0),
+    )?;
+    if shared_drive_id_count > 0 {
+        return Ok(true);
+    }
+
+    // 2. O drive_file_id é um caminho compartilhado (ex.: `<Jogo>/latest/<arquivo>` usado pelo
+    //    LocalFolderProvider ou igual ao cloud_path) e existe outra versão do mesmo `file_id`
+    //    no banco (mesmo se o upload da versão mais nova ainda estiver pendente ou tiver falhado).
+    let lower_id = drive_file_id.to_ascii_lowercase();
+    let is_shared_latest_path = lower_id.contains("/latest/")
+        || lower_id.contains("\\latest\\")
+        || backup
+            .cloud_path
+            .as_deref()
+            .map(|cp| cp.eq_ignore_ascii_case(drive_file_id))
+            .unwrap_or(false);
+
+    if is_shared_latest_path {
+        let other_versions_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM backups WHERE file_id = ?1 AND id != ?2",
+            params![backup.file_id.to_string(), backup_id_str],
+            |row| row.get(0),
+        )?;
+        if other_versions_count > 0 {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
 }
 
 fn row_to_backup(row: &rusqlite::Row) -> rusqlite::Result<Backup> {

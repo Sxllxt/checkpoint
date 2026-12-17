@@ -120,10 +120,49 @@ fn init_logging(config_dir: &std::path::Path, default_level: &str) {
     checkpoint_app::logging::init_logging(config_dir, default_level);
 }
 
-/// Executa a poda de registros antigos (>30 dias, sempre preservando a versão mais recente
-/// de cada arquivo) e remove objetos físicos órfãos em `objects/<xx>/<hash>`.
-/// Deve ser chamada uma vez na inicialização **antes** de subir o watcher.
-fn run_startup_backup_maintenance(conn: &rusqlite::Connection, backup_root: &std::path::Path) {
+/// Move objetos órfãos (`objects/<xx>/<hash>` sem registro em `backups`) para
+/// `<backup_root>/.quarantine/<YYYY-MM-DD>/` e expurga apenas quarentenas com >14 dias.
+/// Deve ser chamada uma vez na inicialização **antes** de subir o watcher e somente sob `SingleInstanceGuard`.
+fn run_orphan_quarantine(conn: &rusqlite::Connection, backup_root: &std::path::Path) {
+    let backups_repo = checkpoint_db::repositories::BackupsRepo::new(conn);
+    match backups_repo.list_referenced_content_hashes() {
+        Ok(referenced) => {
+            match checkpoint_backup::snapshot::collect_orphan_objects(
+                backup_root,
+                &referenced,
+                std::time::Duration::from_secs(120),
+            ) {
+                Ok(stats) => {
+                    if stats.quarantined_files > 0 {
+                        tracing::info!(
+                            "Quarentena de órfãos: {} objeto(s) movido(s) para .quarantine/ ({:.2} MB; exclusão definitiva após 14 dias).",
+                            stats.quarantined_files,
+                            stats.quarantined_bytes as f64 / (1024.0 * 1024.0)
+                        );
+                    }
+                    if stats.purged_files > 0 {
+                        tracing::info!(
+                            "Quarentena expirada (>14 dias): {} arquivo(s) removido(s) definitivamente ({:.2} MB liberados).",
+                            stats.purged_files,
+                            stats.purged_bytes as f64 / (1024.0 * 1024.0)
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!("Falha na quarentena de objetos órfãos: {}", e),
+            }
+        }
+        Err(e) => tracing::warn!(
+            "Falha ao listar hashes referenciados para quarentena de órfãos (operação abortada por segurança): {}",
+            e
+        ),
+    }
+}
+
+/// Manutenção completa do modo daemon/headless (poda de >30 dias preservando `MAX(version)`,
+/// limpeza de fila antiga e quarentena de órfãos).
+///
+/// Só executa se nenhuma outra instância do checkpoint detiver `Local\checkpoint_Mutex`.
+fn run_daemon_startup_maintenance(conn: &rusqlite::Connection, backup_root: &std::path::Path) {
     let backups_repo = checkpoint_db::repositories::BackupsRepo::new(conn);
     let sync_queue_repo = checkpoint_db::repositories::SyncQueueRepo::new(conn);
 
@@ -147,29 +186,7 @@ fn run_startup_backup_maintenance(conn: &rusqlite::Connection, backup_root: &std
         }
     }
 
-    match backups_repo.list_referenced_content_hashes() {
-        Ok(referenced) => {
-            match checkpoint_backup::snapshot::collect_orphan_objects(
-                backup_root,
-                &referenced,
-                std::time::Duration::from_secs(120),
-            ) {
-                Ok(stats) if stats.removed_files > 0 => {
-                    tracing::info!(
-                        "Coleta de órfãos concluída: {} objeto(s) removido(s) ({:.2} MB liberados).",
-                        stats.removed_files,
-                        stats.freed_bytes as f64 / (1024.0 * 1024.0)
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("Falha na coleta de objetos órfãos: {}", e),
-            }
-        }
-        Err(e) => tracing::warn!(
-            "Falha ao listar hashes referenciados para coleta de órfãos: {}",
-            e
-        ),
-    }
+    run_orphan_quarantine(conn, backup_root);
 }
 
 /// Ponto de entrada do modo desktop: o tokio sobe em background e o
@@ -274,10 +291,11 @@ fn run_desktop_main(_args: Vec<String>) -> anyhow::Result<()> {
                 // Registra o worker no DevUiState
                 state_bg.set_sync_worker(sync_worker_bg.clone()).await;
 
-                // Manutenção inicial (poda segura >30 dias + coleta de objetos órfãos) antes do watcher
+                // Quarentena segura de objetos órfãos na inicialização desktop (sem poda de 30 dias),
+                // executada sob SingleInstanceGuard antes de subir o watcher.
                 {
                     let conn = db_conn_bg.lock().await;
-                    run_startup_backup_maintenance(&conn, &config_bg.paths.backup_dir);
+                    run_orphan_quarantine(&conn, &config_bg.paths.backup_dir);
                 }
 
                 // Executa a descoberta automática de jogos instalados na máquina
@@ -479,8 +497,16 @@ async fn run_resident_daemon(
     // Abre o banco de dados
     let db = Database::open(&config.paths.database_path)?;
 
-    // Limpeza inicial de Banco de Dados (Pruning seguro + Coleta de órfãos em disco)
-    run_startup_backup_maintenance(&db.conn, &config.paths.backup_dir);
+    // Só executa manutenção inicial / quarentena se nenhuma outra instância do checkpoint estiver ativa
+    let _headless_instance_guard =
+        checkpoint_app::SingleInstanceGuard::acquire("Local\\checkpoint_Mutex");
+    if _headless_instance_guard.is_some() {
+        run_daemon_startup_maintenance(&db.conn, &config.paths.backup_dir);
+    } else {
+        tracing::info!(
+            "Outra instância do checkpoint está ativa; pulando manutenção/quarentena de disco para evitar corrida."
+        );
+    }
     let games_repo = GamesRepo::new(&db.conn);
     let locations_repo = SaveLocationsRepo::new(&db.conn);
 

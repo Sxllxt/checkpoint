@@ -156,6 +156,12 @@ impl SnapshotManager {
             return Err(e.into());
         }
 
+        // Atualiza mtime para o instante atual: no Windows, `copy` preserva a data do save original,
+        // o que burlaria proteções baseadas em idade do arquivo.
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&obj_path) {
+            let _ = f.set_modified(SystemTime::now());
+        }
+
         debug!("Objeto imutável gravado: {}", obj_path.display());
         Ok(obj_path)
     }
@@ -357,11 +363,18 @@ pub fn compute_relative_save_path(
     }
 }
 
+/// Nome da pasta de quarentena dentro de `backup_root`.
+pub const QUARANTINE_DIR_NAME: &str = ".quarantine";
+/// Retenção padrão em dias para arquivos movidos para `.quarantine/<YYYY-MM-DD>/` antes da exclusão definitiva.
+pub const DEFAULT_QUARANTINE_RETENTION_DAYS: i64 = 14;
+
 /// Estatísticas retornadas pela coleta de objetos órfãos em `objects/<xx>/<hash>`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct OrphanCleanupStats {
-    pub removed_files: usize,
-    pub freed_bytes: u64,
+    pub quarantined_files: usize,
+    pub quarantined_bytes: u64,
+    pub purged_files: usize,
+    pub purged_bytes: u64,
 }
 
 /// Calcula o diretório de backup seguro para um jogo dentro de `backup_root`,
@@ -417,11 +430,14 @@ pub fn dir_size_bytes(dir: &Path) -> u64 {
     total
 }
 
-/// Remove arquivos físicos em `<backup_root>/*/objects/<xx>/<hash>` cujo `<hash>`
-/// não esteja presente em `referenced_hashes`.
+/// Move arquivos físicos em `<backup_root>/*/objects/<xx>/<hash>` cujo `<hash>`
+/// não esteja presente em `referenced_hashes` para `<backup_root>/.quarantine/<YYYY-MM-DD>/<jogo>/<xx>/<hash>`,
+/// e expurga definitivamente apenas pastas `.quarantine/<YYYY-MM-DD>` com mais de `retention_days` dias.
 ///
 /// Regras de segurança:
-/// - **Nunca** toca em `latest/` ou `daily/`.
+/// - **Nunca** apaga diretamente na coleta: órfãos vão sempre para `.quarantine/` (recuperáveis por 14 dias),
+///   protegendo o usuário mesmo em caso de banco vazio ou recriado.
+/// - **Nunca** toca em `latest/`, `daily/` ou na própria pasta `.quarantine/` durante a varredura de jogos.
 /// - Ignora arquivos `.tmp*` ou nomes que não sejam hashes hexadecimais válidos (`len >= 32`).
 /// - Ignora arquivos modificados mais recentemente que `min_age` para evitar corrida com backups recém-gravados.
 pub fn collect_orphan_objects(
@@ -429,12 +445,30 @@ pub fn collect_orphan_objects(
     referenced_hashes: &HashSet<String>,
     min_age: Duration,
 ) -> Result<OrphanCleanupStats> {
+    collect_orphan_objects_with_retention(
+        backup_root,
+        referenced_hashes,
+        min_age,
+        DEFAULT_QUARANTINE_RETENTION_DAYS,
+    )
+}
+
+/// Variante configurável de `collect_orphan_objects` permitindo ajustar a retenção de quarentena em testes.
+pub fn collect_orphan_objects_with_retention(
+    backup_root: &Path,
+    referenced_hashes: &HashSet<String>,
+    min_age: Duration,
+    quarantine_retention_days: i64,
+) -> Result<OrphanCleanupStats> {
     let mut stats = OrphanCleanupStats::default();
     if !backup_root.exists() || !backup_root.is_dir() {
         return Ok(stats);
     }
 
     let now = SystemTime::now();
+    let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let quarantine_today_root = backup_root.join(QUARANTINE_DIR_NAME).join(&today_str);
+
     let game_dirs = match std::fs::read_dir(backup_root) {
         Ok(rd) => rd,
         Err(_) => return Ok(stats),
@@ -447,6 +481,15 @@ pub fn collect_orphan_objects(
         if !game_ft.is_dir() || game_ft.is_symlink() {
             continue;
         }
+        let game_dir_name = game_entry.file_name();
+        let Some(game_name_str) = game_dir_name.to_str() else {
+            continue;
+        };
+        // Nunca tratar pastas internas (ex.: `.quarantine`) como pastas de jogo
+        if game_name_str.starts_with('.') {
+            continue;
+        }
+
         let objects_dir = game_entry.path().join("objects");
         if !objects_dir.exists() || !objects_dir.is_dir() {
             continue;
@@ -463,6 +506,7 @@ pub fn collect_orphan_objects(
                 continue;
             }
             let bucket_path = bucket_entry.path();
+            let bucket_name = bucket_entry.file_name();
             let Ok(obj_entries) = std::fs::read_dir(&bucket_path) else {
                 continue;
             };
@@ -508,9 +552,38 @@ pub fn collect_orphan_objects(
                 }
 
                 let size = meta.len();
-                if std::fs::remove_file(obj_entry.path()).is_ok() {
-                    stats.removed_files += 1;
-                    stats.freed_bytes = stats.freed_bytes.saturating_add(size);
+                let quarantine_dest = quarantine_today_root
+                    .join(game_name_str)
+                    .join(&bucket_name)
+                    .join(&file_name);
+
+                if let Some(parent) = quarantine_dest.parent() {
+                    if std::fs::create_dir_all(parent).is_err() {
+                        continue;
+                    }
+                }
+
+                let src = obj_entry.path();
+                let moved = if quarantine_dest.exists() {
+                    // Objeto idêntico já existe na quarentena de hoje: remove duplicata na origem
+                    std::fs::remove_file(&src).is_ok()
+                } else {
+                    match std::fs::rename(&src, &quarantine_dest) {
+                        Ok(()) => true,
+                        Err(_) => {
+                            // Fallback copy + remove caso rename falhe
+                            if std::fs::copy(&src, &quarantine_dest).is_ok() {
+                                std::fs::remove_file(&src).is_ok()
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                };
+
+                if moved {
+                    stats.quarantined_files += 1;
+                    stats.quarantined_bytes = stats.quarantined_bytes.saturating_add(size);
                 }
             }
 
@@ -519,7 +592,87 @@ pub fn collect_orphan_objects(
         }
     }
 
+    // Expurga definitivamente apenas pastas `.quarantine/<YYYY-MM-DD>` expiradas (> retention_days)
+    let (purged_files, purged_bytes) =
+        purge_expired_quarantine(backup_root, quarantine_retention_days);
+    stats.purged_files = purged_files;
+    stats.purged_bytes = purged_bytes;
+
     Ok(stats)
+}
+
+/// Remove definitivamente subpastas `.quarantine/<YYYY-MM-DD>` mais antigas que `retention_days`.
+pub fn purge_expired_quarantine(backup_root: &Path, retention_days: i64) -> (usize, u64) {
+    let quarantine_root = backup_root.join(QUARANTINE_DIR_NAME);
+    if !quarantine_root.exists() || !quarantine_root.is_dir() {
+        return (0, 0);
+    }
+
+    let cutoff_date =
+        chrono::Local::now().date_naive() - chrono::Duration::days(retention_days.max(0));
+    let mut purged_files = 0usize;
+    let mut purged_bytes = 0u64;
+
+    let Ok(entries) = std::fs::read_dir(&quarantine_root) else {
+        return (0, 0);
+    };
+
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let dir_name = entry.file_name();
+        let Some(name_str) = dir_name.to_str() else {
+            continue;
+        };
+        let Ok(dir_date) = chrono::NaiveDate::parse_from_str(name_str, "%Y-%m-%d") else {
+            continue;
+        };
+        if dir_date < cutoff_date {
+            let path = entry.path();
+            let (files, bytes) = count_dir_files_and_bytes(&path);
+            if std::fs::remove_dir_all(&path).is_ok() {
+                purged_files += files;
+                purged_bytes = purged_bytes.saturating_add(bytes);
+            }
+        }
+    }
+
+    // Remove `.quarantine` se ficou completamente vazia
+    let _ = std::fs::remove_dir(&quarantine_root);
+
+    (purged_files, purged_bytes)
+}
+
+fn count_dir_files_and_bytes(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                files += 1;
+                if let Ok(meta) = entry.metadata() {
+                    bytes = bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    (files, bytes)
 }
 
 #[cfg(test)]
@@ -613,18 +766,121 @@ mod tests {
         // Com min_age alto (10 min), o órfão recém-criado é preservado para evitar corrida
         let stats_guarded =
             collect_orphan_objects(&backup_root, &refs, Duration::from_secs(600)).unwrap();
-        assert_eq!(stats_guarded.removed_files, 0);
+        assert_eq!(stats_guarded.quarantined_files, 0);
         assert!(orphan_path.exists());
 
-        // Com min_age = 0, o órfão é coletado; referenciado, .tmp, latest/ e daily/ permanecem
+        // Simula também uma quarentena expirada (>14 dias) que deve ser purgada definitivamente
+        let expired_dir = backup_root
+            .join(QUARANTINE_DIR_NAME)
+            .join("2020-01-01")
+            .join("OldGame")
+            .join("00");
+        std::fs::create_dir_all(&expired_dir).unwrap();
+        let expired_file = expired_dir.join(hash_orphan);
+        std::fs::write(&expired_file, b"EXPIRED_DATA").unwrap();
+
+        // Com min_age = 0, o órfão vai para `.quarantine/<hoje>/` (recuperável); expirado é purgado
         let stats = collect_orphan_objects(&backup_root, &refs, Duration::ZERO).unwrap();
-        assert_eq!(stats.removed_files, 1);
-        assert_eq!(stats.freed_bytes, b"ORPHAN_PAYLOAD_12345".len() as u64);
-        assert!(!orphan_path.exists(), "Objeto órfão deve ser removido");
+        assert_eq!(stats.quarantined_files, 1);
+        assert_eq!(
+            stats.quarantined_bytes,
+            b"ORPHAN_PAYLOAD_12345".len() as u64
+        );
+        assert_eq!(stats.purged_files, 1);
+        assert_eq!(stats.purged_bytes, b"EXPIRED_DATA".len() as u64);
+
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let quarantined_path = backup_root
+            .join(QUARANTINE_DIR_NAME)
+            .join(&today)
+            .join("Blasphemous")
+            .join("ff")
+            .join(hash_orphan);
+        assert!(!orphan_path.exists(), "Objeto órfão deve sair de objects/");
+        assert!(
+            quarantined_path.exists(),
+            "Objeto órfão deve ser preservado em .quarantine/<hoje>/"
+        );
+        assert_eq!(
+            std::fs::read(&quarantined_path).unwrap(),
+            b"ORPHAN_PAYLOAD_12345"
+        );
+        assert!(
+            !expired_file.exists(),
+            "Quarentena >14 dias deve ser purgada"
+        );
         assert!(kept_path.exists(), "Objeto referenciado deve permanecer");
         assert!(tmp_obj_path.exists(), "Arquivo .tmp em voo deve permanecer");
         assert!(latest_path.exists(), "latest/ nunca pode ser apagado");
         assert!(daily_path.exists(), "daily/ nunca pode ser apagado");
+    }
+
+    #[test]
+    fn empty_db_quarantines_objects_instead_of_permanently_deleting() {
+        let tmp = tempdir().unwrap();
+        let backup_root = tmp.path().join("backups");
+        let hash = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let obj_path = backup_root
+            .join("Cyberpunk 2077")
+            .join("objects")
+            .join("11")
+            .join(hash);
+        std::fs::create_dir_all(obj_path.parent().unwrap()).unwrap();
+        std::fs::write(&obj_path, b"CRITICAL_SAVE_BACKUP").unwrap();
+
+        // Simula banco vazio ou recriado (nenhum hash referenciado)
+        let empty_refs = HashSet::new();
+        let stats = collect_orphan_objects(&backup_root, &empty_refs, Duration::ZERO).unwrap();
+
+        assert_eq!(stats.quarantined_files, 1);
+        assert_eq!(stats.purged_files, 0, "Nada deve ser apagado em definitivo");
+
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let recovered = backup_root
+            .join(QUARANTINE_DIR_NAME)
+            .join(&today)
+            .join("Cyberpunk 2077")
+            .join("11")
+            .join(hash);
+        assert!(
+            recovered.exists(),
+            "Arquivo deve permanecer recuperável em .quarantine/<hoje>/"
+        );
+        assert_eq!(std::fs::read(&recovered).unwrap(), b"CRITICAL_SAVE_BACKUP");
+    }
+
+    #[tokio::test]
+    async fn store_content_object_refreshes_mtime_so_concurrent_scan_preserves_it() {
+        let tmp = tempdir().unwrap();
+        let backup_root = tmp.path().join("backups");
+        let source_save = tmp.path().join("old_save.sav");
+        std::fs::write(&source_save, b"OLD_SAVE_PAYLOAD").unwrap();
+
+        // Retrodata o save original para 3 dias atrás (simulando save antigo copiado no Windows)
+        let three_days_ago = SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source_save)
+            .unwrap()
+            .set_modified(three_days_ago)
+            .unwrap();
+
+        let hash = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let mgr = SnapshotManager::new(backup_root.clone(), 10);
+        let obj_path = mgr
+            .store_content_object("Elden Ring", &source_save, hash)
+            .await
+            .unwrap();
+
+        // Mesmo sem o registro existir no DB ainda, o objeto recém-gravado tem mtime fresco e não é movido
+        let empty_refs = HashSet::new();
+        let stats =
+            collect_orphan_objects(&backup_root, &empty_refs, Duration::from_secs(120)).unwrap();
+        assert_eq!(stats.quarantined_files, 0);
+        assert!(
+            obj_path.exists(),
+            "Objeto recém-gravado ainda não registrado no banco deve ser preservado"
+        );
     }
 
     #[test]

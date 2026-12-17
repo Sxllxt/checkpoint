@@ -1164,32 +1164,70 @@ impl DevUiState {
         Ok(trimmed.to_string())
     }
 
+    /// Conta quantas outras localizações de save (do mesmo jogo OU de jogos homônimos em outras
+    /// plataformas cujo `sanitize_name` gere a mesma pasta case-insensitive em `backups/`) existem
+    /// além de `exclude_location_id`. Em caso de erro de leitura no SQLite, retorna `1` por segurança.
+    fn count_other_locations_sharing_backup_dir(
+        conn: &Connection,
+        exclude_location_id: &str,
+        game_name: &str,
+    ) -> usize {
+        let target_sanitized =
+            checkpoint_backup::snapshot::sanitize_name(game_name).to_ascii_lowercase();
+        if target_sanitized.is_empty() {
+            return 0;
+        }
+        let mut stmt = match conn.prepare(
+            "SELECT g.name
+             FROM save_locations sl
+             JOIN games g ON sl.game_id = g.id
+             WHERE sl.id != ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        let rows = match stmt.query_map([exclude_location_id], |row| row.get::<_, String>(0)) {
+            Ok(r) => r,
+            Err(_) => return 1,
+        };
+        let mut count = 0usize;
+        for row in rows {
+            match row {
+                Ok(other_name) => {
+                    if checkpoint_backup::snapshot::sanitize_name(&other_name).to_ascii_lowercase()
+                        == target_sanitized
+                    {
+                        count += 1;
+                    }
+                }
+                Err(_) => return 1,
+            }
+        }
+        count
+    }
+
     /// Retorna prévia segura do que será apagado em disco ao remover uma localização.
-    /// Só indica exclusão de `backups/<Jogo>` quando esta for a última localização restante do jogo.
+    /// Só indica exclusão de `backups/<Jogo>` quando nenhuma outra localização do mesmo jogo
+    /// ou de um jogo homônimo (mesmo `sanitize_name`, case-insensitive) compartilhar essa pasta.
     pub async fn get_location_removal_preview(&self, location_id: Uuid) -> Result<RemovalPreview> {
         let loc_id_str = location_id.to_string();
         let (game_name, other_locations_count) = {
             let conn = self.db.lock().await;
-            let (game_id, game_name): (String, String) = conn
+            let game_name: String = conn
                 .query_row(
-                    "SELECT sl.game_id, g.name
+                    "SELECT g.name
                      FROM save_locations sl
                      JOIN games g ON sl.game_id = g.id
                      WHERE sl.id = ?1",
                     [&loc_id_str],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| row.get(0),
                 )
                 .map_err(|_| anyhow::anyhow!("Local de save não encontrado"))?;
 
-            let other_count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM save_locations WHERE game_id = ?1 AND id != ?2",
-                    rusqlite::params![game_id, loc_id_str],
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
+            let sharing_count =
+                Self::count_other_locations_sharing_backup_dir(&conn, &loc_id_str, &game_name);
 
-            (game_name, other_count.max(0) as usize)
+            (game_name, sharing_count)
         };
 
         let will_delete_local_backups = other_locations_count == 0;
@@ -1269,21 +1307,26 @@ impl DevUiState {
                 // Remove o local de save
                 conn.execute("DELETE FROM save_locations WHERE id = ?1", [&loc_id_str])?;
 
-                // Verifica se ainda restam outras localizações para este mesmo game_id
+                // Remove registro do jogo caso não restem localizações para este game_id
                 let remaining_for_game: i64 = conn
                     .query_row(
                         "SELECT COUNT(*) FROM save_locations WHERE game_id = ?1",
                         [&game_id],
                         |row| row.get(0),
                     )
-                    .unwrap_or(0);
+                    .unwrap_or(1);
 
-                let is_last_location = remaining_for_game == 0;
-                if is_last_location {
+                if remaining_for_game == 0 {
                     let _ = conn.execute("DELETE FROM games WHERE id = ?1", [&game_id]);
                 }
 
-                Some((path, game_name, is_last_location))
+                // Só libera exclusão da pasta física `backups/<Jogo>` se NENHUM outro local
+                // (do mesmo jogo OU de um jogo homônimo em outra plataforma) usar a mesma pasta.
+                let sharing_remaining =
+                    Self::count_other_locations_sharing_backup_dir(&conn, &loc_id_str, &game_name);
+                let safe_to_delete_backup_dir = sharing_remaining == 0;
+
+                Some((path, game_name, safe_to_delete_backup_dir))
             } else {
                 None
             }

@@ -575,3 +575,79 @@ async fn test_remove_game_location_cleans_disk_only_on_last_location() {
     // Saves originais do jogo permanecem intactos
     assert!(save_dir_1.exists() && save_dir_2.exists());
 }
+
+#[tokio::test]
+async fn test_remove_homonymous_game_preserves_shared_backup_dir() {
+    let temp_root = tempdir().expect("Falha ao criar tempdir");
+    let db_path = temp_root.path().join("vault.db");
+    let db = Database::open(&db_path).expect("Falha ao abrir banco");
+    let backup_dir = temp_root.path().join("backups");
+
+    let save_steam = temp_root.path().join("saves_hades_steam");
+    let save_epic = temp_root.path().join("saves_hades_epic");
+    std::fs::create_dir_all(&save_steam).unwrap();
+    std::fs::create_dir_all(&save_epic).unwrap();
+
+    // Pasta compartilhada por jogos homônimos em plataformas diferentes (`Hades` vs `hades`)
+    let shared_backup_dir = backup_dir.join("Hades");
+    let latest_file = shared_backup_dir.join("latest").join("Profile1.sav");
+    std::fs::create_dir_all(latest_file.parent().unwrap()).unwrap();
+    std::fs::write(&latest_file, vec![7u8; 2048]).unwrap();
+
+    let game_steam = Game::new(
+        "Hades",
+        Platform::Steam,
+        Some("1145360".into()),
+        Confidence::High,
+    );
+    let game_epic = Game::new("hades", Platform::Gog, None, Confidence::High);
+    GamesRepo::new(&db.conn).insert(&game_steam).unwrap();
+    GamesRepo::new(&db.conn).insert(&game_epic).unwrap();
+
+    let loc_steam = SaveLocation::new(
+        game_steam.id,
+        save_steam.clone(),
+        SaveLocationType::Directory,
+    );
+    let loc_epic = SaveLocation::new(game_epic.id, save_epic.clone(), SaveLocationType::Directory);
+    SaveLocationsRepo::new(&db.conn).upsert(&loc_steam).unwrap();
+    SaveLocationsRepo::new(&db.conn).upsert(&loc_epic).unwrap();
+
+    let db_mutex = Arc::new(Mutex::new(db.conn));
+    let state = DevUiState::new(
+        db_mutex,
+        db_path,
+        backup_dir.clone(),
+        None,
+        Duration::from_secs(30),
+    );
+
+    // Remover o jogo da Steam NÃO pode apagar backups/Hades porque o homônimo da Epic ainda existe
+    let preview_steam = state
+        .get_location_removal_preview(loc_steam.id)
+        .await
+        .unwrap();
+    assert_eq!(preview_steam.other_locations_count, 1);
+    assert!(!preview_steam.will_delete_local_backups);
+    assert_eq!(preview_steam.local_backup_bytes, 0);
+
+    let freed_steam = state.remove_game_location(loc_steam.id).await.unwrap();
+    assert_eq!(freed_steam, 0);
+    assert!(
+        shared_backup_dir.exists() && latest_file.exists(),
+        "Remover jogo homônimo deve preservar backups/Hades do outro jogo"
+    );
+
+    // Ao remover também o homônimo da Epic (último restante), agora sim libera a pasta
+    let preview_epic = state
+        .get_location_removal_preview(loc_epic.id)
+        .await
+        .unwrap();
+    assert_eq!(preview_epic.other_locations_count, 0);
+    assert!(preview_epic.will_delete_local_backups);
+    assert_eq!(preview_epic.local_backup_bytes, 2048);
+
+    let freed_epic = state.remove_game_location(loc_epic.id).await.unwrap();
+    assert_eq!(freed_epic, 2048);
+    assert!(!shared_backup_dir.exists());
+}

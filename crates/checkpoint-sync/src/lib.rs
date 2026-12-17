@@ -199,6 +199,29 @@ impl<P: CloudProvider> SyncEngine<P> {
                 SyncOperation::Delete => {
                     // Google Drive API requer o drive_file_id (ID opaco), e NUNCA o cloud_path lógico
                     if let Some(ref drive_file_id) = backup.drive_file_id {
+                        // Defesa em profundidade: nunca deletar objeto remoto compartilhado (`latest/` ou
+                        // mesmo `drive_file_id` usado por outra versão ainda presente no banco).
+                        if backups_repo
+                            .is_cloud_ref_protected_from_delete(&backup, drive_file_id)
+                            .unwrap_or(true)
+                        {
+                            info!(
+                                "Deleção remota ignorada para '{}' pois o caminho/ID na nuvem continua protegido por versão mais recente.",
+                                drive_file_id
+                            );
+                            let tx = conn.unchecked_transaction()?;
+                            tx.execute(
+                                "DELETE FROM sync_queue WHERE id = ?1",
+                                rusqlite::params![item.id.to_string()],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM backups WHERE id = ?1",
+                                rusqlite::params![backup.id.to_string()],
+                            )?;
+                            tx.commit()?;
+                            continue;
+                        }
+
                         match self.provider.delete(drive_file_id).await {
                             Ok(_) => {
                                 info!("Arquivo removido do Drive (File ID: {})", drive_file_id);
@@ -419,6 +442,33 @@ impl<P: CloudProvider> SyncEngine<P> {
                 SyncOperation::Delete => {
                     let local_snapshot_exists = delete_info.unwrap_or(false);
                     if let Some(ref drive_file_id) = backup.drive_file_id {
+                        // Defesa em profundidade: verifica antes da chamada de rede se o caminho/ID
+                        // na nuvem continua protegido por outra versão restante no banco.
+                        let is_protected = {
+                            let conn = db.lock().await;
+                            BackupsRepo::new(&conn)
+                                .is_cloud_ref_protected_from_delete(&backup, drive_file_id)
+                                .unwrap_or(true)
+                        };
+                        if is_protected {
+                            info!(
+                                "Deleção remota ignorada para '{}' pois o caminho/ID na nuvem continua protegido por versão mais recente.",
+                                drive_file_id
+                            );
+                            let conn = db.lock().await;
+                            let tx = conn.unchecked_transaction()?;
+                            tx.execute(
+                                "DELETE FROM sync_queue WHERE id = ?1",
+                                rusqlite::params![item.id.to_string()],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM backups WHERE id = ?1",
+                                rusqlite::params![backup.id.to_string()],
+                            )?;
+                            tx.commit()?;
+                            continue;
+                        }
+
                         // Deleção de rede assíncrona SEM LOCK DO BANCO
                         let delete_result = self.provider.delete(drive_file_id).await;
 
