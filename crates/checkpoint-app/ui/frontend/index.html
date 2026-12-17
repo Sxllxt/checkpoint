@@ -34,6 +34,11 @@
   <!-- ── App Body ── -->
   <div class="app-body">
 
+    <!-- Barrinha discreta de operação: só a barra no topo do conteúdo,
+         sem textos mudando. O fim é avisado pelo toast. -->
+    <div id="op-bar" class="op-bar" aria-hidden="true"><i></i></div>
+    <span id="op-bar-live" class="sr-only" role="status" aria-live="polite"></span>
+
     <!-- ── Sidebar ── -->
     <aside class="app-sidebar">
       <!-- Logo Brand -->
@@ -65,22 +70,20 @@
       <!-- Settings & Quick Actions at bottom -->
       <div class="sidebar-footer">
         <!-- Card de atualização (substitui o bloco das Configurações) -->
+        <!-- Simplificado: uma linha só. Atualizado = check + versão;
+             com nova versão = "Nova versão disponível" + botão Atualizar. -->
         <div id="sidebar-update-card" class="sidebar-update-card">
           <div class="update-card-top">
-            <span class="update-dot" aria-hidden="true"></span>
-            <span class="update-card-version">checkpoint <strong id="app-current-version">...</strong></span>
-            <button id="btn-open-releases-github" type="button" class="update-icon-btn" title="Ver no GitHub" aria-label="Ver no GitHub">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14L21 3"/></svg>
-            </button>
+            <span class="update-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.5 9.5 17.5 19.5 6.5"/></svg>
+            </span>
+            <span class="update-card-version"><span id="update-line">Checkpoint</span> <strong id="app-current-version">...</strong></span>
             <button id="btn-check-updates" type="button" class="update-icon-btn" title="Verificar atualizações" aria-label="Verificar atualizações">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 3v5h-5"/></svg>
             </button>
           </div>
-          <p id="update-status-text" class="update-card-status">Você está na versão mais recente.</p>
           <div id="update-available-panel" class="update-panel hidden">
-            <p id="update-available-title" class="update-available-title">Nova versão disponível</p>
-            <button id="btn-install-update" type="button" class="btn-primary update-install-btn">Baixar e Instalar</button>
-            <pre id="update-release-notes" class="update-notes hidden"></pre>
+            <button id="btn-install-update" type="button" class="btn-primary update-install-btn">Atualizar</button>
           </div>
         </div>
         <a id="nav-config" href="#" class="nav-link">

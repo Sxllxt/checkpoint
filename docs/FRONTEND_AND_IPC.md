@@ -37,6 +37,7 @@ Abaixo está a especificação completa de todos os **37 comandos IPC** registra
 | :--- | :--- | :--- | :--- |
 | `window_minimize` | `window: WebviewWindow` | `Result<(), String>` | Minimiza a janela e força a liberação imediata de memória ociosa (`trim_process_memory`). |
 | `window_toggle_maximize`| `window: WebviewWindow` | `Result<(), String>` | Alterna a janela entre o estado maximizado e a dimensão restaurada normal. |
+| `window_is_maximized` | `window: WebviewWindow` | `bool` | Informa se a janela está maximizada; o frontend usa para tirar os cantos arredondados ao maximizar. |
 | `window_close` | `window: WebviewWindow` | `Result<(), String>` | Oculta a janela (`window.hide()`), mantendo o daemon ativo no System Tray. |
 | `get_config` | *(nenhum)* | `Result<ConfigDto, String>` | Retorna os parâmetros de configuração ativos no `config.toml` e o status de autostart no Registro. |
 | `save_config` | `new_cfg: ConfigDto` | `Result<String, String>` | Valida e salva novas configurações no `config.toml` e atualiza a chave `HKCU\...\Run` do Windows. |
@@ -118,7 +119,7 @@ A navegação ocorre sem recarregamento de página (*Single Page Application*):
 * **Atividade (`nav-atividade`):** Feed cronológico decrescente de todos os snapshots com filtro por jogo e botão de restauração.
 * **Nuvem (`nav-nuvem`):** Status dos provedores, detecção automática de pastas locais (OneDrive/Google Drive) e botão de alternância.
 * **Configurações (`nav-config`):** Parâmetros de retenção de versões, tempo de debounce, autostart e ferramentas de manutenção (otimização do banco e exportação em ZIP).
-* **Card de Atualização na Sidebar (`sidebar-update-card`):** Versão instalada, status e ações de verificar/instalar atualização ficam no rodapé da sidebar, acima de Configurações (não mais dentro das Configurações). Quando há nova versão, o card acende em azul/ciano e exibe o botão de instalação e as notas da versão.
+* **Card de Atualização na Sidebar (`sidebar-update-card`):** Simplificado para uma linha só, no rodapé da sidebar, acima de Configurações. Atualizado: check verde + `Checkpoint vX.Y.Z` (versão dinâmica de `get_app_version`) e botão de ícone para verificar. Com nova versão: `Nova versão disponível` + botão em largura total `Atualizar para vX.Y.Z`, com a versão vinda de `check_for_updates` (`latest_version`), sem parágrafo nem notas de versão no card.
 * **Identidade Visual:** A marca do app (sidebar e barra de título) é uma bandeirinha de checkpoint em SVG inline, combinando com o toast. O modo escuro usa brilho ambiente em gradientes CSS e painéis translúcidos (vidro falso, sem `backdrop-filter` generalizado); o modo claro usa superfícies sólidas opacas, fundo uniforme e nenhum bloom, para nenhuma cor se sobrepor na faixa superior.
 
 ### 4.2. Diálogos e Feedback Visual
@@ -126,4 +127,6 @@ A navegação ocorre sem recarregamento de página (*Single Page Application*):
 * **Sistema de Toasts Flutuantes (`showToast`):** Notificações em formato de bandeirinha de checkpoint (mastro com bolinha dourada e flâmula com recorte em V) fincadas no canto inferior direito, com auto-dismiss após 4 segundos e cores distintas para `success` (verde), `error` (vermelho) e `info` (azul/ciano).
 * **Formatação de Tempo Relativo (`timeAgo`):** Converte strings ISO 8601 em descrições amigáveis em português (`agora mesmo`, `há 15 min`, `há 2h`, `10 de out`).
 * **Polling Leve Inteligente:** Um `setInterval` de 10 segundos atualiza periodicamente apenas a aba que está visível no momento (`nav-inicio` ou `nav-atividade`), sem desperdiçar ciclos de CPU em abas ocultas.
+* **Barrinha de Operação (`op-bar`):** Indicador discreto de operação em andamento — só uma barra fina no topo da área de conteúdo, sem card e sem textos mudando (linguagem simples para todo tipo de usuário). Desliza azul ao buscar jogos, sincronizar, fazer backup ou restaurar; fica verde por ~1,2s ao concluir e vermelha por ~3,5s em erro, com o aviso em texto no toast. Conta operações simultâneas (`activityBar`) e também aparece na sincronização em segundo plano enquanto `sync_pending_count > 0`, com polling leve de 5s apenas enquanto houver arquivos pendentes, parando ao zerar.
+* **Janela com Cantos Arredondados:** A janela é transparente (`transparent: true`, `shadow: false` no `tauri.conf.json` — a sombra nativa em janela transparente gera borda branca no Windows) e o contêiner raiz recorta a interface com `border-radius: 16px` e borda sutil. Ao maximizar, o frontend consulta `window_is_maximized` (no resize) e aplica `.window-maximized`, voltando aos cantos retos.
 
