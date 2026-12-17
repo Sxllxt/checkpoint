@@ -109,6 +109,12 @@ pub fn window_toggle_maximize(window: WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn window_is_maximized(window: WebviewWindow) -> bool {
+    // Usado pelo frontend para tirar os cantos arredondados ao maximizar.
+    window.is_maximized().unwrap_or(false)
+}
+
+#[tauri::command]
 pub fn window_close(window: WebviewWindow) -> Result<(), String> {
     let _ = window.hide();
     trim_process_memory();
@@ -539,6 +545,7 @@ pub fn run_tauri_app(state: Arc<DevUiState>) -> anyhow::Result<()> {
         .invoke_handler(tauri::generate_handler![
             window_minimize,
             window_toggle_maximize,
+            window_is_maximized,
             window_close,
             get_config,
             save_config,

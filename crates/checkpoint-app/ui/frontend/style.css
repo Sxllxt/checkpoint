@@ -1419,15 +1419,14 @@ body { background: #eef3f9; }
   box-shadow: 0 1px 3px rgba(31, 58, 95, 0.10);
 }
 .update-card-top { display: flex; align-items: center; gap: 8px; }
-.update-dot {
-  width: 9px; height: 9px; flex: 0 0 9px; border-radius: 50%;
-  background: #22c55e;
-  box-shadow: 0 0 0 3px #d9f2e1;
+.update-icon {
+  width: 18px; height: 18px; flex: 0 0 18px;
+  display: grid; place-items: center; border-radius: 50%;
+  background: #1d9e50; color: #ffffff;
 }
-.sidebar-update-card.available .update-dot {
-  background: #126fc2;
-  box-shadow: 0 0 0 3px #cbe4fa;
-}
+.update-icon svg { width: 11px; height: 11px; }
+.sidebar-update-card.available .update-icon { background: #126fc2; }
+.sidebar-update-card.available #btn-check-updates { display: none; }
 .update-card-version {
   font-size: 12.5px; font-weight: 700; color: #10233d;
   flex: 1; min-width: 0; white-space: nowrap;
@@ -1445,24 +1444,16 @@ body { background: #eef3f9; }
 .update-icon-btn svg { width: 15px; height: 15px; }
 .update-icon-btn.spinning svg { animation: spin .8s linear infinite; }
 .update-icon-btn:disabled { opacity: .6; cursor: wait; }
-.update-card-status {
-  margin-top: 7px;
-  font-size: 12px; line-height: 1.45; color: #49617f;
-}
-.sidebar-update-card.available .update-card-status { color: #10233d; font-weight: 600; }
 .sidebar-update-card .update-panel {
   margin-top: 10px;
   padding: 0;
   background: transparent;
   border: none;
 }
-.update-available-title { font-size: 13px; font-weight: 700; color: #0b6fae; }
-.update-install-btn { width: 100%; margin-top: 8px; padding: 9px 12px; }
-.sidebar-update-card .update-notes {
-  margin-top: 10px;
-  max-height: 130px;
-  background: rgba(255, 255, 255, 0.65);
-  color: #334155;
+/* Uma linha só, sem truncar: "Atualizar para vX.Y.Z" cabe na sidebar. */
+.update-install-btn {
+  width: 100%; margin-top: 0; padding: 10px 12px;
+  white-space: nowrap; font-size: 13px;
 }
 
 /* ── Toast-bandeirinha de checkpoint ──
@@ -1672,14 +1663,13 @@ body.dark .sidebar-update-card.available {
   box-shadow: 0 12px 30px rgba(14, 165, 233, .30), inset 0 1px 0 rgba(255,255,255,.18);
 }
 body.dark .update-card-version { color: #eef5ff; }
-body.dark .update-card-status { color: #9db4d2; }
-body.dark .sidebar-update-card.available .update-card-status { color: #eef5ff; }
-body.dark .update-dot {
-  box-shadow: 0 0 0 3px rgba(34, 197, 94, .16), 0 0 10px rgba(34, 197, 94, .8);
+body.dark .update-icon {
+  background: #22c55e;
+  box-shadow: 0 0 10px rgba(34, 197, 94, .55);
 }
-body.dark .sidebar-update-card.available .update-dot {
-  background: #38bdf8;
-  box-shadow: 0 0 0 3px rgba(56, 189, 248, .22), 0 0 12px rgba(56, 189, 248, .95);
+body.dark .sidebar-update-card.available .update-icon {
+  background: #0ea5e9;
+  box-shadow: 0 0 12px rgba(56, 189, 248, .65);
 }
 body.dark .update-icon-btn {
   background: rgba(125, 184, 255, .08);
@@ -1687,10 +1677,75 @@ body.dark .update-icon-btn {
   color: #9db4d2;
 }
 body.dark .update-icon-btn:hover { background: rgba(125, 184, 255, .18); color: #eef5ff; }
-body.dark .update-available-title { color: #7dd3fc; }
-body.dark .sidebar-update-card .update-notes {
-  background: rgba(4, 10, 22, .45);
-  color: #cbd5e1;
+
+/* ════════════════════════════════════════════════════════════════════════
+   Barrinha discreta de operação + cantos arredondados da janela
+
+   Barrinha: só a barra fina no topo da área de conteúdo (à direita da
+   sidebar de 216px), sem card e sem textos mudando — o app é para todo
+   tipo de usuário. Rodando desliza azul; concluído fica verde ~1,2s;
+   erro fica vermelha ~3,5s. O aviso em texto continua no toast.
+   Modo claro: cores sólidas, sem bloom. Escuro: gradiente + brilho.
+
+   Janela: transparente no Tauri (transparent: true, shadow: false —
+   sombra nativa em janela transparente gera borda branca/caixa no
+   Windows) e o contêiner raiz recorta nos cantos de 16px do protótipo,
+   com a borda sutil acompanhando o contorno. Maximizado = cantos retos
+   (classe .window-maximized no body, via window_is_maximized).
+   ════════════════════════════════════════════════════════════════════════ */
+
+html, body, body.dark { background: transparent; }
+.app-container { border-radius: 16px; }
+body.window-maximized .app-container { border-radius: 0; border-color: transparent; }
+.modal-overlay { border-radius: 16px; }
+body.window-maximized .modal-overlay { border-radius: 0; }
+
+.app-body { position: relative; }
+.op-bar {
+  position: absolute; top: 0; left: 216px; right: 0; height: 3px;
+  overflow: hidden; opacity: 0; pointer-events: none; z-index: 60;
+  transition: opacity .25s ease;
+}
+.op-bar.on { opacity: 1; }
+.op-bar i {
+  display: block; height: 100%; width: 42%; border-radius: 99px;
+  background: #126fc2;
+  transform: translateX(-110%);
+}
+.op-bar.running i { animation: op-slide 1.25s ease-in-out infinite; }
+@keyframes op-slide {
+  0% { transform: translateX(-110%); }
+  55% { transform: translateX(95%); }
+  100% { transform: translateX(245%); }
+}
+.op-bar.done i, .op-bar.error i { width: 100%; transform: none; animation: none; }
+.op-bar.done i { background: #1d9e50; }
+.op-bar.error i { background: #d92d20; }
+
+body.dark .op-bar i {
+  background: linear-gradient(90deg, #2563eb, #0ea5e9, #22d3ee);
+  box-shadow: 0 0 10px rgba(14, 165, 233, .65);
+}
+body.dark .op-bar.done i { background: #22c55e; box-shadow: 0 0 10px rgba(34, 197, 94, .55); }
+body.dark .op-bar.error i { background: #ef4444; box-shadow: 0 0 10px rgba(239, 68, 68, .55); }
+
+.sr-only {
+  position: absolute; width: 1px; height: 1px; margin: -1px;
+  padding: 0; overflow: hidden; clip: rect(0 0 0 0);
+  white-space: nowrap; border: 0;
+}
+
+.btn-spinner {
+  width: 13px; height: 13px; flex: 0 0 13px;
+  border: 2px solid currentColor; border-top-color: transparent;
+  border-radius: 50%; display: inline-block;
+  animation: spin .8s linear infinite; vertical-align: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Sem deslizar: barra cheia e parada enquanto a operação roda. */
+  .op-bar.running i { animation: none; transform: none; width: 100%; opacity: .55; }
+  .btn-spinner { animation: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
