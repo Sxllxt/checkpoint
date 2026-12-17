@@ -1,8 +1,8 @@
 # Relatório de Implementação e Status do Projeto — checkpoint
 
-**Versão Atual:** v1.1.0  
+**Versão Atual:** v1.1.1  
 **Data do Relatório:** Dezembro 2026  
-**Status do Projeto:** Release estável `v1.1.0` publicada na `main` com updater SHA-256 obrigatório, tradução de codinomes, renomeação inline, aba Atividade compacta, crates `checkpoint-*` unificados, 260 testes verdes e 0 vulnerabilidades RustSec.
+**Status do Projeto:** Release estável `v1.1.1` publicada na `main` com rotação de log em runtime, quarentena segura de objetos órfãos (14 dias), limpeza de backups locais na remoção de jogos, proteção de cópias `latest/` na nuvem, 270 testes verdes e 0 vulnerabilidades RustSec.
 
 ---
 
@@ -27,24 +27,24 @@ O **checkpoint** (organizado nos crates `checkpoint-*`) é um sistema completo e
 | **`checkpoint-backup`** | **100% Completo** | Hashing BLAKE3 em streaming constante $O(1)$ de RAM, snapshots versionados (`latest` e `daily`), poda transacional e restauração segura em 4 etapas com Safety Backups. |
 | **`checkpoint-cloud`** | **100% Completo** | Abstração `CloudProvider`, detecção automática de pastas locais do OneDrive e Google Drive, clientes OAuth 2.0 PKCE com armazenamento seguro no Windows Credential Manager e manifesto central de Disaster Recovery (`savevault_manifest.json`). |
 | **`checkpoint-sync`** | **100% Completo** | Motor `SyncEngine` assíncrono com desacoplamento de lock do banco, retentativas com backoff exponencial (até 5 tentativas), dead-lettering e transações atômicas de upload/deleção. |
-| **`checkpoint-app`** | **100% Completo** | Orquestrador unificado do checkpoint, interface gráfica Tauri v2 Desktop (sem console CMD, frameless, temas claro/escuro), bandeja do sistema (*System Tray*), updater com verificação SHA-256, 36 comandos IPC, `ui/models.rs`, logs rotativos e utilitários CLI (`scan_report`, `restore`, `--version`, `--help`). |
+| **`checkpoint-app`** | **100% Completo** | Orquestrador unificado do checkpoint, interface gráfica Tauri v2 Desktop (sem console CMD, frameless, temas claro/escuro), bandeja do sistema (*System Tray*), updater com verificação SHA-256 obrigatória, 37 comandos IPC, `ui/models.rs`, logs rotativos em runtime e utilitários CLI (`scan_report`, `restore`, `--version`, `--help`). |
 
 ---
 
 ## 3. Bateria de Testes Automatizados (QA)
 
-A suíte de testes automatizados conta com **100% de aprovação** (**260 testes** em todos os crates do workspace, incluindo testes de segurança do servidor local, caminhos portáteis, objetos imutáveis BLAKE3, updater com SHA-256 obrigatório e contrato Frontend↔IPC):
+A suíte de testes automatizados conta com **100% de aprovação** (**270 testes** em todos os crates do workspace, incluindo testes de segurança do servidor local, caminhos portáteis, objetos imutáveis BLAKE3, quarentena de órfãos, rotação de log em runtime, proteção de `Delete` na nuvem, updater com SHA-256 obrigatório e contrato Frontend↔IPC):
 ```
 cargo test --workspace
 ```
+* **`checkpoint-app` (52 testes)**: Pipeline E2E, dev-ui, limpeza segura na remoção de jogos/homônimos, rotação de log em runtime, updater SHA-256 obrigatório, contrato Frontend↔IPC, worker de sync, reconciliação periódica, recuperação após crash e restauração segura.
 * **`checkpoint-discovery` (51 testes)**: Parsing de manifestos Steam ACF, leitura do Registro GOG, expansão segura de variáveis, tradução de codinomes, resolução de manifestos e proteção de fallback offline.
-* **`checkpoint-app` (49 testes)**: Pipeline E2E, dev-ui, updater SHA-256 obrigatório, contrato Frontend↔IPC, worker de sync, reconciliação periódica, recuperação após crash e restauração segura.
 * **`checkpoint-cloud` (43 testes)**: Detecção de pastas locais, fluxo OAuth 2.0 PKCE S256 (RFC 7636) com proteção anti-CSRF (`state`), mock de upload/delete e persistência de manifesto.
-* **`checkpoint-db` (37 testes)**: Migrações 001–007, unicidade case-insensitive, persistência referencial, repositórios e idempotência de upsert.
+* **`checkpoint-db` (39 testes)**: Migrações 001–007, poda segura preservando `MAX(version)`, unicidade case-insensitive, persistência referencial, repositórios e idempotência de upsert.
 * **`checkpoint-monitor` (30 testes)**: Coalescência de debouncing, buffer limits, tolerância a sharing violations Win32, recuperação de mutex envenenado e renomeação atômica.
 * **`checkpoint-core` (26 testes)**: Normalização de paths sem prefixos `\\?\`, manipulação de maiúsculas/minúsculas e persistência de config.
-* **`checkpoint-backup` (12 testes)**: Hashing BLAKE3 em streaming, criação de snapshots particionados, rotação de versões e safety backups.
-* **`checkpoint-sync` (12 testes)**: Fila transacional, retentativas com backoff e isolamento de falhas.
+* **`checkpoint-backup` (16 testes)**: Hashing BLAKE3 em streaming, criação de snapshots particionados, quarentena de órfãos (14 dias), rotação de versões e safety backups.
+* **`checkpoint-sync` (13 testes)**: Fila transacional, proteção contra deleção de cópias compartilhadas `latest/` na nuvem, retentativas com backoff e isolamento de falhas.
 
 ---
 

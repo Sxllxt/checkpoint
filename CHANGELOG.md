@@ -4,6 +4,19 @@ All notable changes to **checkpoint** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-17
+
+### Added
+- Runtime log rotation in `checkpoint-app::logging` (`TeeLogWriter` rotates `checkpoint.log` to `checkpoint.log.old` at 5 MB during execution, capping `logs/` at ~10 MB even when running continuously).
+- Safe 14-day quarantine for unreferenced content-addressed objects (`backup_root/.quarantine/<YYYY-MM-DD>/`) instead of permanent deletion on startup, with automatic expiration purge after 14 days and refreshed `mtime` on newly stored objects.
+- Disk space preview (`get_location_removal_preview` IPC command) showing the exact size to be freed before removing a monitored game.
+
+### Fixed
+- Removing a game now cleans up its local `backups/<Game>` folder on disk only when no other monitored location (of the same game or a homonymous game on another platform sharing the same sanitized folder name) references it.
+- Protected shared cloud copies (`<Game>/latest/<file>` and shared `drive_file_id`s) from being deleted when older backup versions are pruned, even when a newer version's upload is pending or failed.
+- Guarded daemon/headless startup maintenance (`--once` / `scan`) behind `SingleInstanceGuard` so it never races with a running desktop instance, and restricted 30-day record pruning to daemon mode while always preserving `MAX(version)` per file.
+- Propagated SQLite read errors strictly in `BackupsRepo::list_referenced_content_hashes` instead of silently skipping rows.
+
 ## [1.1.0] - 2026-12-07
 
 ### Added

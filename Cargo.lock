@@ -533,7 +533,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "checkpoint-app"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-backup"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-cloud"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-db"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "checkpoint-core",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-discovery"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "checkpoint-core",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-monitor"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "checkpoint-core",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-sync"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "async-trait",

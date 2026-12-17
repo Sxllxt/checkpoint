@@ -50,7 +50,7 @@ cargo run --package checkpoint-app --no-default-features
 
 ## 3. Execução de Testes Automatizados
 
-O **checkpoint** possui 260 testes automatizados distribuídos pelos 8 crates do workspace (incluindo testes de integração, segurança, restauração e contrato IPC):
+O **checkpoint** possui 270 testes automatizados distribuídos pelos 8 crates do workspace (incluindo testes de integração, segurança, restauração e contrato IPC):
 
 ### 3.1. Rodar toda a suíte do workspace
 ```powershell

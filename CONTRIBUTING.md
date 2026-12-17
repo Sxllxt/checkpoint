@@ -100,7 +100,7 @@ Before opening a pull request, make sure all tests pass and code style guideline
 ```powershell
 cargo test --workspace
 ```
-*(Currently, 260 automated tests across all 8 crates must pass with zero failures).*
+*(Currently, 270 automated tests across all 8 crates must pass with zero failures).*
 
 ### 2. Format checking
 ```powershell
