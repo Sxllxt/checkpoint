@@ -174,23 +174,34 @@ function formatBytes(bytes) {
 function showToast(message, type = "info") {
     const container = document.getElementById("toast-container");
     if (!container) return;
+    // Toast em formato de bandeirinha de checkpoint: mastro com bolinha
+    // dourada + flâmula com recorte em V (ver .toast-* no style.css).
     const toast = document.createElement("div");
     toast.className = `toast ${type}`;
-    const icon = type === "success" ? "✓" : type === "error" ? "✕" : "ℹ";
+    toast.setAttribute("role", "status");
+    const pole = document.createElement("span");
+    pole.className = "toast-pole";
+    pole.setAttribute("aria-hidden", "true");
+    const flag = document.createElement("span");
+    flag.className = "toast-flag";
+    const icons = {
+        success: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.5 5 5 10-11"/></svg>',
+        error: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+        info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="8" r="1.4" fill="currentColor" stroke="none"/><path d="M12 11.5V17"/></svg>'
+    };
     const iconSpan = document.createElement("span");
-    iconSpan.style.fontWeight = "700";
-    iconSpan.style.fontSize = "14px";
-    iconSpan.textContent = icon;
+    iconSpan.className = "toast-icon";
+    iconSpan.innerHTML = icons[type] || icons.info;
     const msgSpan = document.createElement("span");
-    msgSpan.style.flex = "1";
+    msgSpan.className = "toast-message";
     msgSpan.textContent = String(message ?? "");
-    toast.append(iconSpan, msgSpan);
+    flag.append(iconSpan, msgSpan);
+    toast.append(pole, flag);
     container.appendChild(toast);
+    requestAnimationFrame(() => toast.classList.add("show"));
     setTimeout(() => {
-        toast.style.opacity = "0";
-        toast.style.transform = "translateY(10px)";
-        toast.style.transition = "all 0.3s ease";
-        setTimeout(() => toast.remove(), 300);
+        toast.classList.add("leaving");
+        setTimeout(() => toast.remove(), 260);
     }, 4000);
 }
 
@@ -1853,11 +1864,11 @@ async function runUpdateCheck(silent = false) {
     const titleEl = document.getElementById("update-available-title");
     const notesEl = document.getElementById("update-release-notes");
     const installBtn = document.getElementById("btn-install-update");
-    const navBadge = document.getElementById("nav-config-update-badge");
+    const updateCard = document.getElementById("sidebar-update-card");
 
     if (!silent && checkBtn) {
         checkBtn.disabled = true;
-        checkBtn.textContent = "Verificando...";
+        checkBtn.classList.add("spinning");
     }
 
     try {
@@ -1866,7 +1877,7 @@ async function runUpdateCheck(silent = false) {
 
         if (info.update_available) {
             if (statusText) {
-                statusText.textContent = `Versão instalada: v${info.current_version} — Nova versão v${info.latest_version} disponível!`;
+                statusText.textContent = `Nova versão v${info.latest_version} disponível!`;
             }
             if (titleEl) {
                 titleEl.textContent = `Nova versão v${info.latest_version} disponível`;
@@ -1886,16 +1897,16 @@ async function runUpdateCheck(silent = false) {
                     : "Abrir Download no GitHub";
             }
             panel?.classList.remove("hidden");
-            navBadge?.classList.remove("hidden");
+            updateCard?.classList.add("available");
             if (!silent) {
                 showToast(`Nova versão v${info.latest_version} disponível!`, "info");
             }
         } else {
             if (statusText) {
-                statusText.textContent = `Versão instalada: v${info.current_version} — Você já está na versão mais recente.`;
+                statusText.textContent = "Você já está na versão mais recente.";
             }
             panel?.classList.add("hidden");
-            navBadge?.classList.add("hidden");
+            updateCard?.classList.remove("available");
             if (!silent) {
                 showToast(`Você já está na versão mais recente (v${info.current_version}).`, "success");
             }
@@ -1907,7 +1918,7 @@ async function runUpdateCheck(silent = false) {
     } finally {
         if (!silent && checkBtn) {
             checkBtn.disabled = false;
-            checkBtn.textContent = "Verificar Atualizações";
+            checkBtn.classList.remove("spinning");
         }
     }
 }
