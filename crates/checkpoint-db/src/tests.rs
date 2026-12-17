@@ -1442,4 +1442,137 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].id, g1.id);
     }
+
+    #[test]
+    fn prune_old_records_preserves_latest_version_even_after_30_days() {
+        let db = open_test_db();
+        let games_repo = GamesRepo::new(&db.conn);
+        let locs_repo = SaveLocationsRepo::new(&db.conn);
+        let files_repo = FilesRepo::new(&db.conn);
+        let backups_repo = BackupsRepo::new(&db.conn);
+
+        let game = Game::new(
+            "Idle Game",
+            Platform::Steam,
+            Some("9999".into()),
+            Confidence::High,
+        );
+        games_repo.insert(&game).unwrap();
+        let loc = SaveLocation::new(
+            game.id,
+            PathBuf::from(r"C:\Saves\Idle"),
+            SaveLocationType::Directory,
+        );
+        locs_repo.insert(&loc).unwrap();
+        let file = FileEntry {
+            id: Uuid::new_v4(),
+            save_location_id: loc.id,
+            path: PathBuf::from(r"C:\Saves\Idle\slot1.sav"),
+            hash: "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000".into(),
+            size_bytes: 1024,
+            modified_at: Utc::now(),
+        };
+        files_repo.upsert(&file).unwrap();
+
+        let old_backup = Backup {
+            id: Uuid::new_v4(),
+            file_id: file.id,
+            version: 1,
+            cloud_path: None,
+            drive_file_id: None,
+            content_hash: Some(file.hash.clone()),
+            sync_status: SyncStatus::Synced,
+            created_at: Utc::now() - chrono::Duration::days(31),
+        };
+        backups_repo.insert(&old_backup).unwrap();
+
+        let (deleted, removed_hashes) =
+            backups_repo.prune_old_records_returning_hashes(30).unwrap();
+        assert_eq!(
+            deleted, 0,
+            "Único backup com 31 dias nunca deve ser apagado"
+        );
+        assert!(removed_hashes.is_empty());
+
+        let remaining = backups_repo.list_by_file(file.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, old_backup.id);
+        assert!(backups_repo
+            .list_referenced_content_hashes()
+            .unwrap()
+            .contains(&file.hash));
+    }
+
+    #[test]
+    fn prune_old_records_deletes_older_versions_and_returns_hashes() {
+        let db = open_test_db();
+        let games_repo = GamesRepo::new(&db.conn);
+        let locs_repo = SaveLocationsRepo::new(&db.conn);
+        let files_repo = FilesRepo::new(&db.conn);
+        let backups_repo = BackupsRepo::new(&db.conn);
+
+        let game = Game::new(
+            "Aged Game",
+            Platform::Steam,
+            Some("8888".into()),
+            Confidence::High,
+        );
+        games_repo.insert(&game).unwrap();
+        let loc = SaveLocation::new(
+            game.id,
+            PathBuf::from(r"C:\Saves\Aged"),
+            SaveLocationType::Directory,
+        );
+        locs_repo.insert(&loc).unwrap();
+        let h1 = "1111111111111111111111111111111111111111111111111111111111111111".to_string();
+        let h2 = "2222222222222222222222222222222222222222222222222222222222222222".to_string();
+        let file = FileEntry {
+            id: Uuid::new_v4(),
+            save_location_id: loc.id,
+            path: PathBuf::from(r"C:\Saves\Aged\slot1.sav"),
+            hash: h2.clone(),
+            size_bytes: 2048,
+            modified_at: Utc::now(),
+        };
+        files_repo.upsert(&file).unwrap();
+
+        let b1 = Backup {
+            id: Uuid::new_v4(),
+            file_id: file.id,
+            version: 1,
+            cloud_path: None,
+            drive_file_id: None,
+            content_hash: Some(h1.clone()),
+            sync_status: SyncStatus::Synced,
+            created_at: Utc::now() - chrono::Duration::days(45),
+        };
+        let b2 = Backup {
+            id: Uuid::new_v4(),
+            file_id: file.id,
+            version: 2,
+            cloud_path: None,
+            drive_file_id: None,
+            content_hash: Some(h2.clone()),
+            sync_status: SyncStatus::Synced,
+            created_at: Utc::now() - chrono::Duration::days(35),
+        };
+        backups_repo.insert(&b1).unwrap();
+        backups_repo.insert(&b2).unwrap();
+
+        let (deleted, removed_hashes) =
+            backups_repo.prune_old_records_returning_hashes(30).unwrap();
+        assert_eq!(
+            deleted, 1,
+            "Apenas v1 deve ser removida; v2 (MAX) deve permanecer"
+        );
+        assert_eq!(removed_hashes, vec![h1.clone()]);
+
+        let remaining = backups_repo.list_by_file(file.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].version, 2);
+
+        let refs = backups_repo.list_referenced_content_hashes().unwrap();
+        assert!(!refs.contains(&h1));
+        assert!(refs.contains(&h2));
+    }
 }

@@ -31,7 +31,7 @@ const { invoke } = window.__TAURI__.core;
 const resultado = await invoke("nome_do_comando", { parametro: valor });
 ```
 
-Abaixo está a especificação completa de todos os **36 comandos IPC** registrados no backend (`tauri_app.rs`):
+Abaixo está a especificação completa de todos os **37 comandos IPC** registrados no backend (`tauri_app.rs`):
 
 | Comando | Parâmetros Rust / JS | Retorno (Rust / JS) | Descrição e Comportamento |
 | :--- | :--- | :--- | :--- |
@@ -54,7 +54,8 @@ Abaixo está a especificação completa de todos os **36 comandos IPC** registra
 | `scan_games` | *(State Arc<DevUiState>)* | `Result<ScanResultView, String>` | Executa a varredura e descoberta multiplataforma (Steam, Epic, Xbox, GOG, EA, Ubisoft, emuladores e Ludusavi). |
 | `clean_unrecognized_games` | *(State Arc<DevUiState>)* | `Result<usize, String>` | Remove registros órfãos ou de jogos genéricos não mapeados do histórico da interface. |
 | `rename_game` | `location_id: String`, `new_name: String` | `Result<String, String>` | Renomeia o jogo associado à localização no SQLite (aplicando a todos os seus locais de save). |
-| `remove_game_location` | `location_id: String` | `Result<(), String>` | Remove o monitoramento de um jogo específico da base de dados e o adiciona à blacklist de ignorados. |
+| `get_location_removal_preview` | `location_id: String` | `Result<RemovalPreview, String>` | Calcula quantas outras localizações restam para o jogo e o espaço em bytes que será liberado em `backups/<Jogo>` caso seja a última. |
+| `remove_game_location` | `location_id: String` | `Result<u64, String>` | Remove o monitoramento do local, adiciona à blacklist de ignorados e, se for a última localização do jogo, apaga `backups/<Jogo>` do disco retornando os bytes liberados. |
 | `get_ignored_locations` | *(State Arc<DevUiState>)* | `Result<Vec<IgnoredLocationView>, String>` | Lista os jogos/pastas atualmente presentes na blacklist (`ignored_locations`). |
 | `unignore_location` | `id: String` | `Result<(), String>` | Remove um item da blacklist para que possa voltar a ser descoberto e monitorado. |
 | `restore_snapshot` | `snapshot_id: String`, `target_type: Option<String>` | `Result<RestoreApiResponse, String>` | Executa a rotina de restauração segura em 4 etapas (validação de hash, Safety Backup e rename atômico). |

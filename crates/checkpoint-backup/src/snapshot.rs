@@ -1,7 +1,9 @@
 use anyhow::Result;
 use checkpoint_core::models::{Backup, SyncStatus};
 use chrono::Utc;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use tracing::{debug, info};
 use uuid::Uuid;
 
@@ -355,6 +357,171 @@ pub fn compute_relative_save_path(
     }
 }
 
+/// Estatísticas retornadas pela coleta de objetos órfãos em `objects/<xx>/<hash>`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OrphanCleanupStats {
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+}
+
+/// Calcula o diretório de backup seguro para um jogo dentro de `backup_root`,
+/// garantindo que o caminho resultante é um filho direto válido (nunca vazio, `.` ou `..`).
+pub fn safe_game_backup_dir(backup_root: &Path, game_name: &str) -> Option<PathBuf> {
+    let trimmed = game_name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    let safe_name = sanitize_name(trimmed);
+    if safe_name.is_empty()
+        || safe_name == "."
+        || safe_name == ".."
+        || safe_name.contains('/')
+        || safe_name.contains('\\')
+    {
+        return None;
+    }
+    let candidate = backup_root.join(&safe_name);
+    if candidate == backup_root || candidate.parent() != Some(backup_root) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Calcula o tamanho total em bytes dos arquivos regulares dentro de um diretório (sem seguir symlinks).
+pub fn dir_size_bytes(dir: &Path) -> u64 {
+    if !dir.exists() || !dir.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Remove arquivos físicos em `<backup_root>/*/objects/<xx>/<hash>` cujo `<hash>`
+/// não esteja presente em `referenced_hashes`.
+///
+/// Regras de segurança:
+/// - **Nunca** toca em `latest/` ou `daily/`.
+/// - Ignora arquivos `.tmp*` ou nomes que não sejam hashes hexadecimais válidos (`len >= 32`).
+/// - Ignora arquivos modificados mais recentemente que `min_age` para evitar corrida com backups recém-gravados.
+pub fn collect_orphan_objects(
+    backup_root: &Path,
+    referenced_hashes: &HashSet<String>,
+    min_age: Duration,
+) -> Result<OrphanCleanupStats> {
+    let mut stats = OrphanCleanupStats::default();
+    if !backup_root.exists() || !backup_root.is_dir() {
+        return Ok(stats);
+    }
+
+    let now = SystemTime::now();
+    let game_dirs = match std::fs::read_dir(backup_root) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(stats),
+    };
+
+    for game_entry in game_dirs.flatten() {
+        let Ok(game_ft) = game_entry.file_type() else {
+            continue;
+        };
+        if !game_ft.is_dir() || game_ft.is_symlink() {
+            continue;
+        }
+        let objects_dir = game_entry.path().join("objects");
+        if !objects_dir.exists() || !objects_dir.is_dir() {
+            continue;
+        }
+
+        let Ok(buckets) = std::fs::read_dir(&objects_dir) else {
+            continue;
+        };
+        for bucket_entry in buckets.flatten() {
+            let Ok(bucket_ft) = bucket_entry.file_type() else {
+                continue;
+            };
+            if !bucket_ft.is_dir() || bucket_ft.is_symlink() {
+                continue;
+            }
+            let bucket_path = bucket_entry.path();
+            let Ok(obj_entries) = std::fs::read_dir(&bucket_path) else {
+                continue;
+            };
+
+            for obj_entry in obj_entries.flatten() {
+                let Ok(obj_ft) = obj_entry.file_type() else {
+                    continue;
+                };
+                if !obj_ft.is_file() || obj_ft.is_symlink() {
+                    continue;
+                }
+                let file_name = obj_entry.file_name();
+                let Some(name_str) = file_name.to_str() else {
+                    continue;
+                };
+                // Ignora temporários e qualquer arquivo que não seja hash hexadecimal válido
+                if name_str.contains(".tmp")
+                    || name_str.len() < 32
+                    || !name_str.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    continue;
+                }
+
+                let hash_lower = name_str.to_ascii_lowercase();
+                if referenced_hashes.contains(&hash_lower) || referenced_hashes.contains(name_str) {
+                    continue;
+                }
+
+                let Ok(meta) = obj_entry.metadata() else {
+                    continue;
+                };
+                if !min_age.is_zero() {
+                    if let Ok(modified) = meta.modified() {
+                        if let Ok(age) = now.duration_since(modified) {
+                            if age < min_age {
+                                continue;
+                            }
+                        } else {
+                            // Timestamp no futuro (clock skew) — preserva por segurança
+                            continue;
+                        }
+                    }
+                }
+
+                let size = meta.len();
+                if std::fs::remove_file(obj_entry.path()).is_ok() {
+                    stats.removed_files += 1;
+                    stats.freed_bytes = stats.freed_bytes.saturating_add(size);
+                }
+            }
+
+            // Limpa subpasta <xx> se ficou vazia (best-effort)
+            let _ = std::fs::remove_dir(&bucket_path);
+        }
+    }
+
+    Ok(stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +576,67 @@ mod tests {
 
         assert_eq!(std::fs::read(&latest_a).unwrap(), b"SLOT_A_DATA");
         assert_eq!(std::fs::read(&latest_b).unwrap(), b"SLOT_B_DATA");
+    }
+
+    #[test]
+    fn collect_orphan_objects_removes_unreferenced_and_preserves_referenced_and_latest() {
+        let tmp = tempdir().unwrap();
+        let backup_root = tmp.path().join("backups");
+        let game_dir = backup_root.join("Blasphemous");
+
+        let hash_kept = "aabbccdd11223344556677889900aabbccdd11223344556677889900aabbccdd";
+        let hash_orphan = "ffeeddcc11223344556677889900ffeeddcc11223344556677889900ffeeddcc";
+
+        let kept_path = game_dir.join("objects").join("aa").join(hash_kept);
+        let orphan_path = game_dir.join("objects").join("ff").join(hash_orphan);
+        let tmp_obj_path = game_dir
+            .join("objects")
+            .join("ff")
+            .join(format!("{}.tmp_1234", hash_orphan));
+        let latest_path = game_dir.join("latest").join("savegame_0.save");
+        let daily_path = game_dir.join("daily").join("savegame_0.save");
+
+        std::fs::create_dir_all(kept_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(latest_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(daily_path.parent().unwrap()).unwrap();
+
+        std::fs::write(&kept_path, b"KEPT_DATA").unwrap();
+        std::fs::write(&orphan_path, b"ORPHAN_PAYLOAD_12345").unwrap();
+        std::fs::write(&tmp_obj_path, b"IN_FLIGHT_TMP").unwrap();
+        std::fs::write(&latest_path, b"LATEST_SAVE").unwrap();
+        std::fs::write(&daily_path, b"DAILY_SAVE").unwrap();
+
+        let mut refs = HashSet::new();
+        refs.insert(hash_kept.to_string());
+
+        // Com min_age alto (10 min), o órfão recém-criado é preservado para evitar corrida
+        let stats_guarded =
+            collect_orphan_objects(&backup_root, &refs, Duration::from_secs(600)).unwrap();
+        assert_eq!(stats_guarded.removed_files, 0);
+        assert!(orphan_path.exists());
+
+        // Com min_age = 0, o órfão é coletado; referenciado, .tmp, latest/ e daily/ permanecem
+        let stats = collect_orphan_objects(&backup_root, &refs, Duration::ZERO).unwrap();
+        assert_eq!(stats.removed_files, 1);
+        assert_eq!(stats.freed_bytes, b"ORPHAN_PAYLOAD_12345".len() as u64);
+        assert!(!orphan_path.exists(), "Objeto órfão deve ser removido");
+        assert!(kept_path.exists(), "Objeto referenciado deve permanecer");
+        assert!(tmp_obj_path.exists(), "Arquivo .tmp em voo deve permanecer");
+        assert!(latest_path.exists(), "latest/ nunca pode ser apagado");
+        assert!(daily_path.exists(), "daily/ nunca pode ser apagado");
+    }
+
+    #[test]
+    fn safe_game_backup_dir_blocks_empty_and_traversal() {
+        let root = Path::new(r"C:\Users\Test\AppData\Roaming\checkpoint\backups");
+        assert!(safe_game_backup_dir(root, "").is_none());
+        assert!(safe_game_backup_dir(root, "   ").is_none());
+        assert!(safe_game_backup_dir(root, ".").is_none());
+        assert!(safe_game_backup_dir(root, "..").is_none());
+        assert_eq!(
+            safe_game_backup_dir(root, "Cyberpunk 2077"),
+            Some(root.join("Cyberpunk 2077"))
+        );
     }
 }

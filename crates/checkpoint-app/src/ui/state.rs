@@ -1164,78 +1164,190 @@ impl DevUiState {
         Ok(trimmed.to_string())
     }
 
-    pub async fn remove_game_location(&self, location_id: Uuid) -> Result<()> {
-        let conn = self.db.lock().await;
+    /// Retorna prévia segura do que será apagado em disco ao remover uma localização.
+    /// Só indica exclusão de `backups/<Jogo>` quando esta for a última localização restante do jogo.
+    pub async fn get_location_removal_preview(&self, location_id: Uuid) -> Result<RemovalPreview> {
+        let loc_id_str = location_id.to_string();
+        let (game_name, other_locations_count) = {
+            let conn = self.db.lock().await;
+            let (game_id, game_name): (String, String) = conn
+                .query_row(
+                    "SELECT sl.game_id, g.name
+                     FROM save_locations sl
+                     JOIN games g ON sl.game_id = g.id
+                     WHERE sl.id = ?1",
+                    [&loc_id_str],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|_| anyhow::anyhow!("Local de save não encontrado"))?;
 
+            let other_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM save_locations WHERE game_id = ?1 AND id != ?2",
+                    rusqlite::params![game_id, loc_id_str],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+
+            (game_name, other_count.max(0) as usize)
+        };
+
+        let will_delete_local_backups = other_locations_count == 0;
+        let local_backup_bytes = if will_delete_local_backups {
+            let backup_root = self.get_backup_root();
+            checkpoint_backup::snapshot::safe_game_backup_dir(&backup_root, &game_name)
+                .map(|dir| checkpoint_backup::snapshot::dir_size_bytes(&dir))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        Ok(RemovalPreview {
+            game_name,
+            other_locations_count,
+            will_delete_local_backups,
+            local_backup_bytes,
+        })
+    }
+
+    pub async fn remove_game_location(&self, location_id: Uuid) -> Result<u64> {
         let loc_id_str = location_id.to_string();
 
-        // Obtém caminho e nome do jogo para persistir nos ignorados
-        let mut loc_info: Option<(String, String)> = None;
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT sl.path, g.name
-             FROM save_locations sl
-             JOIN games g ON sl.game_id = g.id
-             WHERE sl.id = ?1",
-        ) {
-            if let Ok(mut rows) = stmt.query([&loc_id_str]) {
-                if let Ok(Some(row)) = rows.next() {
-                    let path: String = row.get(0).unwrap_or_default();
-                    let name: String = row.get(1).unwrap_or_default();
-                    loc_info = Some((path, name));
+        let removed_info: Option<(String, String, bool)> = {
+            let conn = self.db.lock().await;
+
+            // Obtém game_id, caminho e nome do jogo para persistir nos ignorados
+            let mut loc_info: Option<(String, String, String)> = None;
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT sl.game_id, sl.path, g.name
+                 FROM save_locations sl
+                 JOIN games g ON sl.game_id = g.id
+                 WHERE sl.id = ?1",
+            ) {
+                if let Ok(mut rows) = stmt.query([&loc_id_str]) {
+                    if let Ok(Some(row)) = rows.next() {
+                        let game_id: String = row.get(0).unwrap_or_default();
+                        let path: String = row.get(1).unwrap_or_default();
+                        let name: String = row.get(2).unwrap_or_default();
+                        loc_info = Some((game_id, path, name));
+                    }
                 }
             }
+
+            if let Some((game_id, path, game_name)) = loc_info {
+                // Salva na lista de caminhos ignorados
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO ignored_locations (id, path, game_name, created_at)
+                     VALUES (?1, ?2, ?3, datetime('now'))",
+                    rusqlite::params![uuid::Uuid::new_v4().to_string(), path, game_name],
+                );
+
+                // Remove itens da fila de sincronização
+                let _ = conn.execute(
+                    "DELETE FROM sync_queue WHERE backup_id IN (
+                        SELECT b.id FROM backups b
+                        JOIN files f ON b.file_id = f.id
+                        WHERE f.save_location_id = ?1
+                    )",
+                    [&loc_id_str],
+                );
+
+                // Remove snapshots/backups associados a este local
+                let _ = conn.execute(
+                    "DELETE FROM backups WHERE file_id IN (
+                        SELECT id FROM files WHERE save_location_id = ?1
+                    )",
+                    [&loc_id_str],
+                );
+
+                // Remove arquivos monitorados
+                let _ = conn.execute(
+                    "DELETE FROM files WHERE save_location_id = ?1",
+                    [&loc_id_str],
+                );
+
+                // Remove o local de save
+                conn.execute("DELETE FROM save_locations WHERE id = ?1", [&loc_id_str])?;
+
+                // Verifica se ainda restam outras localizações para este mesmo game_id
+                let remaining_for_game: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM save_locations WHERE game_id = ?1",
+                        [&game_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+
+                let is_last_location = remaining_for_game == 0;
+                if is_last_location {
+                    let _ = conn.execute("DELETE FROM games WHERE id = ?1", [&game_id]);
+                }
+
+                Some((path, game_name, is_last_location))
+            } else {
+                None
+            }
+        };
+
+        let mut freed_bytes = 0u64;
+        if let Some((path, game_name, is_last_location)) = removed_info {
+            if is_last_location {
+                let backup_root = self.get_backup_root();
+                if let Some(game_dir) =
+                    checkpoint_backup::snapshot::safe_game_backup_dir(&backup_root, &game_name)
+                {
+                    if game_dir.exists() && game_dir.is_dir() {
+                        // Validação canônica extra garantindo que o alvo está estritamente dentro de backup_root
+                        let strictly_inside = match (
+                            std::fs::canonicalize(&backup_root),
+                            std::fs::canonicalize(&game_dir),
+                        ) {
+                            (Ok(canon_root), Ok(canon_dir)) => {
+                                canon_dir != canon_root && canon_dir.starts_with(&canon_root)
+                            }
+                            _ => false,
+                        };
+
+                        if strictly_inside {
+                            let bytes = checkpoint_backup::snapshot::dir_size_bytes(&game_dir);
+                            match tokio::fs::remove_dir_all(&game_dir).await {
+                                Ok(()) => {
+                                    freed_bytes = bytes;
+                                    tracing::info!(
+                                        "Backups locais de '{}' removidos do disco ({:.2} MB liberados): {}",
+                                        game_name,
+                                        bytes as f64 / (1024.0 * 1024.0),
+                                        game_dir.display()
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Falha ao remover pasta de backups locais '{}': {}",
+                                        game_dir.display(),
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let msg = if freed_bytes > 0 {
+                format!(
+                    "Jogo/Local '{}' removido do monitoramento ({:.2} MB liberados em disco)",
+                    game_name,
+                    freed_bytes as f64 / (1024.0 * 1024.0)
+                )
+            } else {
+                format!("Jogo/Local '{}' removido do monitoramento", game_name)
+            };
+
+            self.record_event(DevUiEventLevel::Info, msg, Some(path))
+                .await;
         }
 
-        if let Some((path, game_name)) = loc_info {
-            // Salva na lista de caminhos ignorados
-            let _ = conn.execute(
-                "INSERT OR IGNORE INTO ignored_locations (id, path, game_name, created_at)
-                 VALUES (?1, ?2, ?3, datetime('now'))",
-                rusqlite::params![uuid::Uuid::new_v4().to_string(), path, game_name],
-            );
-
-            // Remove itens da fila de sincronização
-            let _ = conn.execute(
-                "DELETE FROM sync_queue WHERE backup_id IN (
-                    SELECT b.id FROM backups b
-                    JOIN files f ON b.file_id = f.id
-                    WHERE f.save_location_id = ?1
-                )",
-                [&loc_id_str],
-            );
-
-            // Remove snapshots/backups associados a este local
-            let _ = conn.execute(
-                "DELETE FROM backups WHERE file_id IN (
-                    SELECT id FROM files WHERE save_location_id = ?1
-                )",
-                [&loc_id_str],
-            );
-
-            // Remove arquivos monitorados
-            let _ = conn.execute(
-                "DELETE FROM files WHERE save_location_id = ?1",
-                [&loc_id_str],
-            );
-
-            // Remove o local de save
-            conn.execute("DELETE FROM save_locations WHERE id = ?1", [&loc_id_str])?;
-
-            // Remove o jogo caso não possua nenhum outro local de save
-            let _ = conn.execute(
-                "DELETE FROM games WHERE id NOT IN (SELECT DISTINCT game_id FROM save_locations)",
-                [],
-            );
-
-            self.record_event(
-                DevUiEventLevel::Info,
-                format!("Jogo/Local '{}' removido do monitoramento", game_name),
-                Some(path),
-            )
-            .await;
-        }
-
-        Ok(())
+        Ok(freed_bytes)
     }
 
     /// Executa a restauração de um snapshot com safety backup através da API real.

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::ui::state::{
     CleanResult, CloudConfigView, CloudGameBackupView, CloudRestoreResult, DashboardSummary,
     DevUiState, ExportResult, IgnoredLocationView, LocationView, OptimizationResult,
-    ReconciliationView, RestoreApiResponse, SafetyBackupGroup, SnapshotView,
+    ReconciliationView, RemovalPreview, RestoreApiResponse, SafetyBackupGroup, SnapshotView,
 };
 use checkpoint_core::config::Config;
 
@@ -339,10 +339,22 @@ pub async fn rename_game(
 }
 
 #[tauri::command]
+pub async fn get_location_removal_preview(
+    state: State<'_, Arc<DevUiState>>,
+    location_id: String,
+) -> Result<RemovalPreview, String> {
+    let id = Uuid::parse_str(&location_id).map_err(|e| e.to_string())?;
+    state
+        .get_location_removal_preview(id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn remove_game_location(
     state: State<'_, Arc<DevUiState>>,
     location_id: String,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let id = Uuid::parse_str(&location_id).map_err(|e| e.to_string())?;
     state
         .remove_game_location(id)
@@ -544,6 +556,7 @@ pub fn run_tauri_app(state: Arc<DevUiState>) -> anyhow::Result<()> {
             scan_games,
             clean_unrecognized_games,
             rename_game,
+            get_location_removal_preview,
             remove_game_location,
             get_ignored_locations,
             unignore_location,

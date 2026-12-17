@@ -116,64 +116,59 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Writer que grava logs simultaneamente em arquivo (`checkpoint.log`) e no `stdout`.
-struct TeeLogWriter {
-    file: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
-}
-
-impl std::io::Write for TeeLogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Ok(mut f) = self.file.lock() {
-            let _ = f.write_all(buf);
-        }
-        let _ = std::io::stdout().write_all(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        if let Ok(mut f) = self.file.lock() {
-            let _ = f.flush();
-        }
-        let _ = std::io::stdout().flush();
-        Ok(())
-    }
-}
-
-/// Inicializa o tracing gravando em `%APPDATA%\checkpoint\logs\checkpoint.log`
-/// (com rotação automática acima de 5 MB) e também no console.
 fn init_logging(config_dir: &std::path::Path, default_level: &str) {
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
+    checkpoint_app::logging::init_logging(config_dir, default_level);
+}
 
-    let logs_dir = config_dir.join("logs");
-    let _ = std::fs::create_dir_all(&logs_dir);
-    let log_file_path = logs_dir.join("checkpoint.log");
+/// Executa a poda de registros antigos (>30 dias, sempre preservando a versão mais recente
+/// de cada arquivo) e remove objetos físicos órfãos em `objects/<xx>/<hash>`.
+/// Deve ser chamada uma vez na inicialização **antes** de subir o watcher.
+fn run_startup_backup_maintenance(conn: &rusqlite::Connection, backup_root: &std::path::Path) {
+    let backups_repo = checkpoint_db::repositories::BackupsRepo::new(conn);
+    let sync_queue_repo = checkpoint_db::repositories::SyncQueueRepo::new(conn);
 
-    // Rotação simples: se ultrapassar 5 MB, move para checkpoint.log.old
-    if let Ok(meta) = std::fs::metadata(&log_file_path) {
-        if meta.len() > 5 * 1024 * 1024 {
-            let old_path = logs_dir.join("checkpoint.log.old");
-            let _ = std::fs::rename(&log_file_path, &old_path);
+    match backups_repo.prune_old_records_returning_hashes(30) {
+        Ok((count, _removed_hashes)) if count > 0 => {
+            tracing::info!(
+                "Pruning: {} backup(s) antigo(s) removido(s) do DB (última versão por arquivo preservada).",
+                count
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Falha ao podar backups antigos do DB: {}", e),
+    }
+
+    if let Ok(count) = sync_queue_repo.prune_completed_or_old(30) {
+        if count > 0 {
+            tracing::info!(
+                "Pruning: {} item(ns) antigo(s) da fila de sync removido(s).",
+                count
+            );
         }
     }
 
-    if let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_file_path)
-    {
-        let shared = std::sync::Arc::new(std::sync::Mutex::new(file));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .with_ansi(false)
-            .with_writer(move || TeeLogWriter {
-                file: std::sync::Arc::clone(&shared),
-            })
-            .try_init();
-    } else {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .try_init();
+    match backups_repo.list_referenced_content_hashes() {
+        Ok(referenced) => {
+            match checkpoint_backup::snapshot::collect_orphan_objects(
+                backup_root,
+                &referenced,
+                std::time::Duration::from_secs(120),
+            ) {
+                Ok(stats) if stats.removed_files > 0 => {
+                    tracing::info!(
+                        "Coleta de órfãos concluída: {} objeto(s) removido(s) ({:.2} MB liberados).",
+                        stats.removed_files,
+                        stats.freed_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("Falha na coleta de objetos órfãos: {}", e),
+            }
+        }
+        Err(e) => tracing::warn!(
+            "Falha ao listar hashes referenciados para coleta de órfãos: {}",
+            e
+        ),
     }
 }
 
@@ -278,6 +273,12 @@ fn run_desktop_main(_args: Vec<String>) -> anyhow::Result<()> {
             rt.block_on(async move {
                 // Registra o worker no DevUiState
                 state_bg.set_sync_worker(sync_worker_bg.clone()).await;
+
+                // Manutenção inicial (poda segura >30 dias + coleta de objetos órfãos) antes do watcher
+                {
+                    let conn = db_conn_bg.lock().await;
+                    run_startup_backup_maintenance(&conn, &config_bg.paths.backup_dir);
+                }
 
                 // Executa a descoberta automática de jogos instalados na máquina
                 match checkpoint_app::run_full_discovery(&db_conn_bg, &config_dir_bg).await {
@@ -478,19 +479,8 @@ async fn run_resident_daemon(
     // Abre o banco de dados
     let db = Database::open(&config.paths.database_path)?;
 
-    // Limpeza de Banco de Dados (Pruning)
-    let backups_repo = checkpoint_db::repositories::BackupsRepo::new(&db.conn);
-    let sync_queue_repo = checkpoint_db::repositories::SyncQueueRepo::new(&db.conn);
-    if let Ok(count) = backups_repo.prune_old_records(30) {
-        if count > 0 {
-            tracing::info!("Pruning: {} backups antigos removidos do DB.", count);
-        }
-    }
-    if let Ok(count) = sync_queue_repo.prune_completed_or_old(30) {
-        if count > 0 {
-            tracing::info!("Pruning: {} itens da fila de sync removidos.", count);
-        }
-    }
+    // Limpeza inicial de Banco de Dados (Pruning seguro + Coleta de órfãos em disco)
+    run_startup_backup_maintenance(&db.conn, &config.paths.backup_dir);
     let games_repo = GamesRepo::new(&db.conn);
     let locations_repo = SaveLocationsRepo::new(&db.conn);
 

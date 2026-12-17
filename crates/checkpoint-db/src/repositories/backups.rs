@@ -2,6 +2,7 @@ use anyhow::Result;
 use checkpoint_core::models::{Backup, SyncStatus};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 pub struct BackupsRepo<'a> {
@@ -63,12 +64,77 @@ impl<'a> BackupsRepo<'a> {
         Ok(count.max(0) as usize)
     }
 
-    pub fn prune_old_records(&self, days_to_keep: u32) -> Result<usize> {
-        let cutoff = Utc::now() - chrono::Duration::days(days_to_keep as i64);
-        let deleted = self.conn.execute(
-            "DELETE FROM backups WHERE created_at < ?1",
-            params![cutoff.to_rfc3339()],
+    /// Retorna o conjunto de todos os `content_hash` atualmente referenciados em `backups`.
+    /// Usado pela coleta de objetos órfãos em `objects/<xx>/<hash>`.
+    pub fn list_referenced_content_hashes(&self) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT content_hash FROM backups
+             WHERE content_hash IS NOT NULL AND content_hash != ''",
         )?;
+        let hashes = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(hashes)
+    }
+
+    /// Remove registros de backup mais antigos que `days_to_keep`, **preservando sempre
+    /// a versão mais recente (`MAX(version)`) de cada `file_id`**, independente da idade.
+    ///
+    /// Retorna `(quantidade_removida, hashes_dos_registros_removidos)` para permitir
+    /// a poda segura dos arquivos físicos em `objects/`.
+    pub fn prune_old_records_returning_hashes(
+        &self,
+        days_to_keep: u32,
+    ) -> Result<(usize, Vec<String>)> {
+        let cutoff = (Utc::now() - chrono::Duration::days(days_to_keep as i64)).to_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+
+        let targets: Vec<(String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT b.id, b.content_hash
+                 FROM backups b
+                 WHERE b.created_at < ?1
+                   AND b.id NOT IN (
+                       SELECT b1.id
+                       FROM backups b1
+                       WHERE b1.version = (
+                           SELECT MAX(b2.version)
+                           FROM backups b2
+                           WHERE b2.file_id = b1.file_id
+                       )
+                   )",
+            )?;
+            let rows: Vec<(String, Option<String>)> = stmt
+                .query_map(params![cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+
+        let mut deleted = 0usize;
+        let mut removed_hashes = Vec::new();
+
+        for (id, content_hash) in targets {
+            tx.execute(
+                "DELETE FROM sync_queue WHERE backup_id = ?1 AND operation = 'upload'",
+                params![id],
+            )?;
+            let n = tx.execute("DELETE FROM backups WHERE id = ?1", params![id])?;
+            deleted += n;
+            if let Some(h) = content_hash {
+                if !h.is_empty() {
+                    removed_hashes.push(h);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok((deleted, removed_hashes))
+    }
+
+    pub fn prune_old_records(&self, days_to_keep: u32) -> Result<usize> {
+        let (deleted, _) = self.prune_old_records_returning_hashes(days_to_keep)?;
         Ok(deleted)
     }
 

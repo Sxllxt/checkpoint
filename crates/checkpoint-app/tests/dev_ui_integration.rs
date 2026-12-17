@@ -498,3 +498,80 @@ async fn test_dev_ui_security_origin_host_and_token_enforcement() {
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), server_handle).await;
 }
+
+#[tokio::test]
+async fn test_remove_game_location_cleans_disk_only_on_last_location() {
+    let temp_root = tempdir().expect("Falha ao criar tempdir");
+    let db_path = temp_root.path().join("vault.db");
+    let db = Database::open(&db_path).expect("Falha ao abrir banco");
+    let backup_dir = temp_root.path().join("backups");
+
+    let save_dir_1 = temp_root.path().join("saves_slot_a");
+    let save_dir_2 = temp_root.path().join("saves_slot_b");
+    std::fs::create_dir_all(&save_dir_1).unwrap();
+    std::fs::create_dir_all(&save_dir_2).unwrap();
+
+    // Cria backups físicos simulados em backups/Elden Ring/{latest,objects}
+    let game_backup_dir = backup_dir.join("Elden Ring");
+    let latest_file = game_backup_dir.join("latest").join("ER0000.sl2");
+    let obj_file = game_backup_dir
+        .join("objects")
+        .join("ab")
+        .join("ab1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd");
+    std::fs::create_dir_all(latest_file.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(obj_file.parent().unwrap()).unwrap();
+    std::fs::write(&latest_file, vec![1u8; 4096]).unwrap();
+    std::fs::write(&obj_file, vec![2u8; 8192]).unwrap();
+
+    let game = Game::new(
+        "Elden Ring",
+        Platform::Steam,
+        Some("1245620".into()),
+        Confidence::High,
+    );
+    GamesRepo::new(&db.conn).insert(&game).unwrap();
+
+    let loc1 = SaveLocation::new(game.id, save_dir_1.clone(), SaveLocationType::Directory);
+    let loc2 = SaveLocation::new(game.id, save_dir_2.clone(), SaveLocationType::Directory);
+    SaveLocationsRepo::new(&db.conn).upsert(&loc1).unwrap();
+    SaveLocationsRepo::new(&db.conn).upsert(&loc2).unwrap();
+
+    let db_mutex = Arc::new(Mutex::new(db.conn));
+    let state = DevUiState::new(
+        db_mutex,
+        db_path,
+        backup_dir.clone(),
+        None,
+        Duration::from_secs(30),
+    );
+
+    // Com 2 locations: preview deve avisar que NÃO apaga backups físicos
+    let preview_multi = state.get_location_removal_preview(loc1.id).await.unwrap();
+    assert_eq!(preview_multi.other_locations_count, 1);
+    assert!(!preview_multi.will_delete_local_backups);
+    assert_eq!(preview_multi.local_backup_bytes, 0);
+
+    // Remover 1ª location deve preservar backups/Elden Ring intacto (A2)
+    let freed_first = state.remove_game_location(loc1.id).await.unwrap();
+    assert_eq!(freed_first, 0);
+    assert!(
+        game_backup_dir.exists() && latest_file.exists() && obj_file.exists(),
+        "Pasta de backups deve permanecer enquanto existir outra location do jogo"
+    );
+
+    // Agora restando só loc2: preview deve indicar exclusão + tamanho exato (12288 bytes)
+    let preview_last = state.get_location_removal_preview(loc2.id).await.unwrap();
+    assert_eq!(preview_last.other_locations_count, 0);
+    assert!(preview_last.will_delete_local_backups);
+    assert_eq!(preview_last.local_backup_bytes, 4096 + 8192);
+
+    // Remover última location apaga backups/Elden Ring do disco e retorna bytes liberados (H3)
+    let freed_last = state.remove_game_location(loc2.id).await.unwrap();
+    assert_eq!(freed_last, 4096 + 8192);
+    assert!(
+        !game_backup_dir.exists(),
+        "Pasta de backups do jogo deve ser apagada após remover a última location"
+    );
+    // Saves originais do jogo permanecem intactos
+    assert!(save_dir_1.exists() && save_dir_2.exists());
+}

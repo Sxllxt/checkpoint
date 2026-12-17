@@ -76,6 +76,15 @@ pub struct IgnoredLocationView {
     pub created_at: String,
 }
 
+/// Prévia do impacto em disco antes de remover um local de save monitorado.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemovalPreview {
+    pub game_name: String,
+    pub other_locations_count: usize,
+    pub will_delete_local_backups: bool,
+    pub local_backup_bytes: u64,
+}
+
 /// Resumo de um jogo disponível no catálogo da nuvem (`savevault_manifest.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudGameBackupView {

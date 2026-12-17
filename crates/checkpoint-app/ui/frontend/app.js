@@ -987,20 +987,40 @@ window.handleRestoreGame = async function(locationId, gameName, targetType) {
 
 window.confirmDeleteGame = async function(locationId, gameName) {
     const displayName = gameName || "este jogo";
+    let preview = null;
+    try {
+        preview = await invoke("get_location_removal_preview", { locationId: String(locationId) });
+    } catch (_) {
+        preview = null;
+    }
+
+    let diskLine = "• Os backups locais deste jogo serão removidos do disco ao parar de monitorar.";
+    if (preview) {
+        if (!preview.will_delete_local_backups) {
+            diskLine = `• Este jogo ainda possui ${preview.other_locations_count} outra(s) pasta(s) monitorada(s), portanto os backups locais em disco serão preservados.`;
+        } else if (preview.local_backup_bytes > 0) {
+            diskLine = `• Os backups locais em disco (${formatBytes(preview.local_backup_bytes)}) serão apagados para liberar espaço.`;
+        } else {
+            diskLine = "• Nenhum backup local adicional em disco precisa ser apagado.";
+        }
+    }
+
     const confirmed = await showConfirmDialog(
         "Parar de monitorar jogo?",
-        `Deseja remover "${displayName}" do monitoramento do checkpoint?\n\n• Seus saves originais e backups já enviados para a nuvem NÃO serão apagados.\n• O jogo vai para a lista de Jogos Ignorados e pode ser reativado a qualquer momento em Configurações.`,
+        `Deseja remover "${displayName}" do monitoramento do checkpoint?\n\n${diskLine}\n• Seus saves originais na pasta do jogo e backups já enviados para a nuvem NÃO serão apagados.\n• O jogo vai para a lista de Jogos Ignorados e pode ser reativado a qualquer momento em Configurações.`,
         { confirmLabel: "Parar de Monitorar", danger: true }
     );
     if (!confirmed) {
         return;
     }
     try {
-        await invoke("remove_game_location", { locationId: String(locationId) });
-        showToast(`"${displayName}" foi removido do monitoramento.`, "success");
+        const freedBytes = await invoke("remove_game_location", { locationId: String(locationId) });
+        const freedMsg = freedBytes > 0 ? ` (${formatBytes(freedBytes)} liberados)` : "";
+        showToast(`"${displayName}" foi removido do monitoramento${freedMsg}.`, "success");
         document.getElementById("modal-game-details")?.classList.add("hidden");
         await loadJogos();
         await loadInicio();
+        await loadAtividade();
     } catch (err) {
         showToast(`Erro ao remover jogo: ${err}`, "error");
     }
